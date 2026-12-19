@@ -10,7 +10,7 @@ COPY pyproject.toml README.md ./
 COPY src ./src
 
 RUN pip install --no-cache-dir . \
-    && python -c "from oracle_gate.treesitter_packs import verify_offline_packs; verify_offline_packs()" \
+    && python -c "from oracle_gate.treesitter_packs import verify_offline_packs; verify_offline_packs(); import hypothesis, defusedxml, zstandard; import oracle_gate.job_r, oracle_gate.job_g, oracle_gate.uds_twin, oracle_gate.postgres_views, oracle_gate.validate_contract_runner" \
     && rm -rf /opt/oracle-gate \
     && mkdir -p /oracle-out \
     && chown 65532:65532 /oracle-out \

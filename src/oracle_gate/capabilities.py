@@ -19,6 +19,18 @@ def _as_list(value: Any) -> list[Any]:
     return value if isinstance(value, list) else []
 
 
+def _is_truthy_flag(value: Any) -> bool:
+    if value is True:
+        return True
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1", "yes", "y", "on"}
+    return False
+
+
 def check_unsupported_capabilities(config: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Return every unsupported Phase-2 capability selected by ``config``."""
 
@@ -63,7 +75,7 @@ def check_unsupported_capabilities(config: dict[str, Any] | None) -> list[dict[s
         for service_index, service in enumerate(
             _as_list(seam.get("ephemeral_services"))
         ):
-            if isinstance(service, dict) and service.get("sut_requires_superuser") is True:
+            if isinstance(service, dict) and _is_truthy_flag(service.get("sut_requires_superuser")):
                 violations.append(
                     violation(
                         "UNSUPPORTED_CAPABILITY",

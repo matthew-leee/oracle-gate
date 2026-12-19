@@ -1067,6 +1067,750 @@ def static_gate_command(
         raise click.exceptions.Exit(1)
 
 
+def _select_completed_check_run(runs: list[Any]) -> dict[str, Any] | None:
+    """Pick the completed check run the lease-reclaim ledger should record."""
+
+    completed: list[tuple[int, dict[str, Any]]] = []
+    for index, run in enumerate(runs):
+        if not isinstance(run, dict):
+            continue
+        if run.get("status") == "completed" or (
+            run.get("status") is None and run.get("conclusion") is not None
+        ):
+            completed.append((index, run))
+    if not completed:
+        return None
+    grade_runs = [(i, r) for i, r in completed if r.get("name") == "oracle-grade"]
+    pool = grade_runs or completed
+
+    def _sort_key(item: tuple[int, dict[str, Any]]) -> tuple[str, int, int]:
+        index, run = item
+        stamp = str(run.get("completed_at") or run.get("started_at") or "")
+        identifier = run.get("id")
+        return (stamp, identifier if isinstance(identifier, int) else -1, index)
+
+    return dict(max(pool, key=_sort_key)[1])
+
+
+def _runs_from_payload(payload: Any) -> list[Any]:
+    if isinstance(payload, list):
+        return list(payload)
+    if isinstance(payload, dict):
+        runs = payload.get("check_runs")
+        if isinstance(runs, list):
+            return list(runs)
+        if payload.get("status") is not None or payload.get("conclusion") is not None:
+            return [payload]
+        single = payload.get("check_run")
+        if isinstance(single, dict):
+            return [single]
+    return []
+
+
+def _build_check_run_lookup(
+    *,
+    api_fixture: str | None = None,
+    target_repo: str | None = None,
+    github_token: str | None = None,
+    api_base: str = "https://api.github.com",
+) -> Any:
+    """Build a ``check_run_lookup(sha)`` callback backed by ``GitHubClient``.
+
+    Supports the offline ``--api-fixture`` mode used by CI/tests and live
+    GitHub Check Runs REST lookups when a token is available.  Expired-lease
+    reclaim needs this to record the actual PASS/FAIL verdict the dead run
+    posted instead of always refunding as an outage.
+    """
+
+    from .deploy import GitHubClient
+
+    client: Any = None
+    if api_fixture:
+        try:
+            client = GitHubClient.from_fixture(api_fixture)
+        except Exception:
+            client = None
+    elif github_token:
+        client = GitHubClient(token=github_token, api_base=api_base)
+    if client is None:
+        return None
+
+    def _lookup(sha: str) -> dict[str, Any] | None:
+        try:
+            payload: Any = None
+            if target_repo:
+                import urllib.parse
+
+                quoted_repo = urllib.parse.quote(str(target_repo), safe="/")
+                quoted_sha = urllib.parse.quote(str(sha), safe="")
+                try:
+                    payload = client.get(
+                        f"/repos/{quoted_repo}/commits/{quoted_sha}/check-runs?per_page=100"
+                    )
+                except Exception:
+                    payload = None
+            if payload is None and getattr(client, "fixture", None) is not None:
+                fixture = client.fixture if isinstance(client.fixture, dict) else {}
+                needle = f"/commits/{sha}/check-runs"
+                for key in fixture:
+                    if needle in str(key):
+                        payload = client.get(str(key))
+                        break
+                if payload is None:
+                    payload = fixture.get("check_runs") or fixture.get("check_run")
+                if payload is None:
+                    for value in fixture.values():
+                        if isinstance(value, dict) and isinstance(value.get("check_runs"), list):
+                            if _runs_from_payload(value):
+                                payload = value
+                                break
+                if payload is None and (
+                    fixture.get("status") is not None or fixture.get("conclusion") is not None
+                ):
+                    payload = fixture
+            if payload is None:
+                return None
+            return _select_completed_check_run(_runs_from_payload(payload))
+        except Exception:
+            return None
+
+    return _lookup
+
+
+@cli.command("job-r")
+@click.option("--repo-dir", "--repo", "repo_dir", default=".", show_default=True, help="Target git repository path.")
+@click.option("--contract", "contract_path", required=True, help="contract.yaml path.")
+@click.option("--state", "--state-file", "state_path", required=True, help="State-branch state file path.")
+@click.option("--pr-number", "pr_number", type=int, required=True, help="Pull request number.")
+@click.option("--head-sha", "head_sha", required=True, help="Graded PR head SHA.")
+@click.option("--run-id", "run_id", default="1", show_default=True, help="Workflow run id.")
+@click.option("--work-dir", "work_dir", default="work", show_default=True, help="Archive export work directory.")
+@click.option("--out", "out_path", default=None, help="Write handoff JSON manifest to this path.")
+@click.option("--base-sha", "base_sha", default=None, help="Graded base SHA override.")
+@click.option("--pr-meta", "pr_meta_path", default=None, help="Optional PR metadata JSON/YAML file.")
+@click.option("--issue-meta", "issue_meta_path", default=None, help="Optional issue metadata JSON/YAML file.")
+@click.option("--owner-login", "owner_login", default=None)
+@click.option("--judge-app-login", "judge_app_login", default=None)
+@click.option("--verify-pr-ref", is_flag=True, default=False)
+@click.option("--regressions-sha", "regressions_sha", default="")
+@click.option("--engine-lock-sha", "engine_lock_sha", default="")
+@click.option("--oracle-repo-sha", "oracle_repo_sha", default="")
+@click.option("--opaque-hashes", is_flag=True, default=False)
+@click.option("--api-fixture", "api_fixture", default=None, help="Offline GitHub API fixture JSON for check-run lookups.")
+@click.option("--target-repo", "target_repo", default=None, help="Target repository slug (owner/name) for check-run lookups.")
+@click.option("--github-token", "github_token", default=None, envvar="GITHUB_TOKEN", help="GitHub token for live check-run lookups.")
+@click.option("--api-base", "api_base", default="https://api.github.com", show_default=True)
+@click.option("--json", "as_json", is_flag=True, default=False)
+def job_r_command(
+    repo_dir: str,
+    contract_path: str,
+    state_path: str,
+    pr_number: int,
+    head_sha: str,
+    run_id: str,
+    work_dir: str,
+    out_path: str | None,
+    base_sha: str | None,
+    pr_meta_path: str | None,
+    issue_meta_path: str | None,
+    owner_login: str | None,
+    judge_app_login: str | None,
+    verify_pr_ref: bool,
+    regressions_sha: str,
+    engine_lock_sha: str,
+    oracle_repo_sha: str,
+    opaque_hashes: bool,
+    api_fixture: str | None,
+    target_repo: str | None,
+    github_token: str | None,
+    api_base: str,
+    as_json: bool,
+) -> None:
+    """Run trusted Job R (resolve-and-stage) and write the handoff JSON."""
+
+    from .job_r import run_job_r
+
+    pr_meta = _load(pr_meta_path, "pr_meta") if pr_meta_path else None
+    issue_meta = _load(issue_meta_path, "issue_meta") if issue_meta_path else None
+    repo_slug = target_repo
+    if repo_slug is None:
+        for _candidate in (contract_path, state_path):
+            try:
+                _loaded = load_structured_file(_candidate)
+            except Exception:
+                continue
+            if isinstance(_loaded, dict):
+                _slug = _loaded.get("target_repo")
+                if isinstance(_slug, str) and _slug.strip():
+                    repo_slug = _slug
+                    break
+    check_run_lookup = _build_check_run_lookup(
+        api_fixture=api_fixture,
+        target_repo=repo_slug,
+        github_token=github_token,
+        api_base=api_base,
+    )
+    manifest = run_job_r(
+        repo_dir,
+        contract_path,
+        state_path,
+        pr_number,
+        head_sha,
+        run_id,
+        work_dir,
+        pr_meta=pr_meta if isinstance(pr_meta, dict) else None,
+        issue_meta=issue_meta if isinstance(issue_meta, dict) else None,
+        owner_login=owner_login,
+        judge_app_login=judge_app_login,
+        base_sha=base_sha,
+        verify_pr_ref=verify_pr_ref,
+        regressions_sha=regressions_sha or "",
+        engine_lock_sha=engine_lock_sha or "",
+        oracle_repo_sha=oracle_repo_sha or "",
+        opaque_hashes=opaque_hashes,
+        check_run_lookup=check_run_lookup,
+    )
+    text = dump_json(manifest)
+    if out_path:
+        target = _write_text(out_path, text)
+        click.echo(f"wrote {target}")
+    if as_json:
+        click.echo(text, nl=False)
+    else:
+        click.echo(f"job-r status: {manifest.get('status')}")
+        click.echo(f"skip_job_g: {manifest.get('skip_job_g')}")
+        if manifest.get("external_id"):
+            click.echo(f"external_id: {manifest.get('external_id')}")
+    if not manifest.get("passed"):
+        raise click.exceptions.Exit(1)
+
+
+@cli.command("job-g")
+@click.option(
+    "--step",
+    "step",
+    type=click.Choice(["build", "prepare", "grade", "verdict", "all"]),
+    default="all",
+    show_default=True,
+    help="Job G step to run.",
+)
+@click.option("--contract", "contract_path", default=None)
+@click.option("--config", "config_path", default=None)
+@click.option("--state", "--state-file", "state_path", default=None)
+@click.option("--handoff", "--manifest", "handoff_path", default=None, help="Job R handoff JSON file.")
+@click.option("--work-dir", "work_dir", default=".", show_default=True)
+@click.option("--out-dir", "out_dir", default=None)
+@click.option("--repo-dir", "--workspace", "--sut-workspace", "workspace_dir", default=None)
+@click.option("--rc-workspace", "rc_workspace_dir", default=None)
+@click.option("--sut-archive", "sut_archive", default=None)
+@click.option("--sut-archive-sha256", "sut_archive_sha256", default=None)
+@click.option("--rc-archive", "rc_archive", default=None)
+@click.option("--rc-archive-sha256", "rc_archive_sha256", default=None)
+@click.option("--oracle-repo-dir", "oracle_repo_dir", default=None)
+@click.option("--engine-lock", "engine_lock_path", default=None)
+@click.option("--regressions-dir", "regressions_dir", default=None)
+@click.option("--raw-results", "--raw-bundle", "--grade-result", "raw_results_path", default=None)
+@click.option("--fencing-token", "fencing_token", default=None)
+@click.option("--attempt-id", "attempt_id", default=None)
+@click.option("--run-id", "run_id", default=None)
+@click.option("--head-sha", "head_sha", default=None)
+@click.option("--base-sha", "base_sha", default=None)
+@click.option("--head-tree-sha", "head_tree_sha", default=None)
+@click.option("--content-id", "content_id", default=None)
+@click.option("--contract-sha256", "contract_sha256", default=None)
+@click.option("--regressions-sha", "regressions_sha", default=None)
+@click.option("--engine-lock-sha", "engine_lock_sha", default=None)
+@click.option("--oracle-repo-sha", "oracle_repo_sha", default=None)
+@click.option("--ephemeral-seed", "ephemeral_seed", default=None)
+@click.option("--current-main-sha", "current_main_sha", default=None)
+@click.option("--api-fixture", "api_fixture", default=None)
+@click.option("--skip-presign-verify", "skip_presign_verify", is_flag=True, default=False)
+@click.option("--pr-number", "pr_number", type=int, default=None)
+@click.option("--pr-state", "pr_state", default=None)
+@click.option("--pr-head-sha", "pr_head_sha", default=None)
+@click.option("--dataset-root", "dataset_roots", multiple=True)
+@click.option("--private-out-dir", "private_out_dir", default=None)
+@click.option("--local", "local_mode", is_flag=True, default=False)
+@click.option("--json", "as_json", is_flag=True, default=False)
+@click.option("--out", "out_path", default=None, help="Write result JSON to this path.")
+def job_g_command(
+    step: str,
+    contract_path: str | None,
+    config_path: str | None,
+    state_path: str | None,
+    handoff_path: str | None,
+    work_dir: str,
+    out_dir: str | None,
+    workspace_dir: str | None,
+    rc_workspace_dir: str | None,
+    sut_archive: str | None,
+    sut_archive_sha256: str | None,
+    rc_archive: str | None,
+    rc_archive_sha256: str | None,
+    oracle_repo_dir: str | None,
+    engine_lock_path: str | None,
+    regressions_dir: str | None,
+    raw_results_path: str | None,
+    fencing_token: str | None,
+    attempt_id: str | None,
+    run_id: str | None,
+    head_sha: str | None,
+    base_sha: str | None,
+    head_tree_sha: str | None,
+    content_id: str | None,
+    contract_sha256: str | None,
+    regressions_sha: str | None,
+    engine_lock_sha: str | None,
+    oracle_repo_sha: str | None,
+    ephemeral_seed: str | None,
+    current_main_sha: str | None,
+    api_fixture: str | None,
+    skip_presign_verify: bool,
+    pr_number: int | None,
+    pr_state: str | None,
+    pr_head_sha: str | None,
+    dataset_roots: tuple[str, ...],
+    private_out_dir: str | None,
+    local_mode: bool,
+    as_json: bool,
+    out_path: str | None,
+) -> None:
+    """Run Job G build/grade/verdict steps or the full pipeline."""
+
+    from .job_g import (
+        load_regressions,
+        run_job_g_pipeline,
+        run_job_g_step1_build,
+        run_job_g_step2a_prepare_oracle,
+        run_job_g_step2b_grade,
+        run_job_g_step3_verdict,
+    )
+
+    contract = _load(contract_path, "contract") if contract_path else None
+    config = _load(config_path, "config") if config_path else None
+    state = _load(state_path, "state") if state_path else None
+    handoff = _load(handoff_path, "handoff") if handoff_path else None
+    if not isinstance(contract, dict):
+        contract = {}
+    if not isinstance(config, dict):
+        config = {}
+    if not isinstance(state, dict):
+        state = None
+    if not isinstance(handoff, dict):
+        handoff = {}
+    if state is None and isinstance(handoff.get("state"), dict):
+        state = handoff["state"]
+    raw_bundle = _load(raw_results_path, "raw_results") if raw_results_path else None
+    pr_snapshot: dict[str, Any] | None = None
+    if pr_state is not None or pr_head_sha is not None:
+        pr_snapshot = {}
+        if pr_state is not None:
+            pr_snapshot["state"] = pr_state
+        if pr_head_sha is not None:
+            pr_snapshot["head"] = {"sha": pr_head_sha}
+    fixture_pr_lookup: Any = None
+    fixture_main_lookup: Any = None
+    if api_fixture:
+        fixture_data = _load(api_fixture, "api_fixture")
+        if not isinstance(fixture_data, dict):
+            fixture_data = {}
+        _fx_pr = fixture_data.get("pr") if isinstance(fixture_data.get("pr"), dict) else None
+        if _fx_pr is None and isinstance(fixture_data.get("pull_request"), dict):
+            _fx_pr = fixture_data.get("pull_request")
+        if _fx_pr is None and isinstance(fixture_data.get("head"), dict) and fixture_data.get("state") is not None:
+            _fx_pr = fixture_data
+        if _fx_pr is None:
+            _fx_state = fixture_data.get("pr_state") or fixture_data.get("state")
+            _fx_head = fixture_data.get("pr_head_sha") or fixture_data.get("head_sha")
+            if _fx_state is not None or _fx_head is not None:
+                _fx_pr = {}
+                if _fx_state is not None:
+                    _fx_pr["state"] = _fx_state
+                if _fx_head is not None:
+                    _fx_pr["head"] = {"sha": _fx_head}
+        _fx_main = (
+            fixture_data.get("current_main_sha")
+            or fixture_data.get("main_sha")
+            or fixture_data.get("current_main")
+            or fixture_data.get("main")
+            or fixture_data.get("base")
+        )
+        if isinstance(_fx_main, dict):
+            _fx_main = _fx_main.get("sha") or _fx_main.get("head_sha")
+        fixture_pr_lookup = (lambda *a, _v=_fx_pr: _v)
+        fixture_main_lookup = (lambda *a, _v=_fx_main: _v)
+    common: dict[str, Any] = {
+        "work_dir": work_dir,
+    }
+    if step == "build":
+        result = run_job_g_step1_build(
+            workspace_dir,
+            config or None,
+            sut_archive=sut_archive,
+            sut_archive_sha256=sut_archive_sha256,
+            rc_archive=rc_archive,
+            rc_archive_sha256=rc_archive_sha256,
+            rc_workspace_dir=rc_workspace_dir,
+            target_repo=str(contract.get("target_repo") or "") or None,
+            handoff=handoff,
+            **common,
+        )
+    elif step == "prepare":
+        result = run_job_g_step2a_prepare_oracle(
+            oracle_repo_dir,
+            config or None,
+            engine_lock_path=engine_lock_path,
+            expected_engine_lock_sha=engine_lock_sha,
+            expected_oracle_repo_sha=oracle_repo_sha,
+            expected_regressions_sha=regressions_sha,
+            regressions_dir=regressions_dir,
+            handoff=handoff,
+            **common,
+        )
+    elif step == "grade":
+        rows, _code, _msg = load_regressions(None, regressions_dir)
+        result = run_job_g_step2b_grade(
+            contract or None,
+            config or None,
+            workspace_dir=workspace_dir,
+            rc_workspace_dir=rc_workspace_dir,
+            repo_dir=workspace_dir,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            regressions=rows,
+            ephemeral_seed=ephemeral_seed,
+            contract_sha256=contract_sha256,
+            dataset_roots=list(dataset_roots) or None,
+            private_out_dir=private_out_dir or out_dir,
+            local=True if local_mode else None,
+            handoff=handoff,
+            **common,
+        )
+    elif step == "verdict":
+        result = run_job_g_step3_verdict(
+            contract or None,
+            config or None,
+            state=state,
+            state_path=state_path,
+            raw_bundle=raw_bundle if isinstance(raw_bundle, dict) else None,
+            handoff=handoff,
+            attempt_id=attempt_id,
+            run_id=run_id,
+            fencing_token=fencing_token,
+            graded_head_sha=head_sha,
+            graded_base_sha=base_sha,
+            head_tree_sha=head_tree_sha,
+            contract_sha256=contract_sha256,
+            regressions_sha=regressions_sha,
+            engine_lock_sha=engine_lock_sha,
+            content_id=content_id,
+            pr=pr_snapshot,
+            pr_lookup=fixture_pr_lookup,
+            main_sha_lookup=fixture_main_lookup,
+            require_presign_verify=not skip_presign_verify,
+            current_main_sha=current_main_sha,
+            private_out_dir=private_out_dir or out_dir,
+            **common,
+        )
+    else:
+        result = run_job_g_pipeline(
+            contract or None,
+            config or None,
+            handoff=handoff,
+            state=state,
+            state_path=state_path,
+            work_dir=work_dir,
+            workspace_dir=workspace_dir,
+            rc_workspace_dir=rc_workspace_dir,
+            sut_archive=sut_archive,
+            sut_archive_sha256=sut_archive_sha256,
+            rc_archive=rc_archive,
+            rc_archive_sha256=rc_archive_sha256,
+            oracle_repo_dir=oracle_repo_dir,
+            engine_lock_path=engine_lock_path,
+            regressions_dir=regressions_dir,
+            fencing_token=fencing_token,
+            attempt_id=attempt_id,
+            run_id=run_id,
+            head_sha=head_sha,
+            base_sha=base_sha,
+            head_tree_sha=head_tree_sha,
+            content_id=content_id,
+            contract_sha256=contract_sha256,
+            regressions_sha=regressions_sha,
+            engine_lock_sha=engine_lock_sha,
+            oracle_repo_sha=oracle_repo_sha,
+            ephemeral_seed=ephemeral_seed,
+            current_main_sha=current_main_sha,
+            pr_lookup=fixture_pr_lookup,
+            main_sha_lookup=fixture_main_lookup,
+            pr=pr_snapshot,
+            require_presign_verify=not skip_presign_verify,
+            dataset_roots=list(dataset_roots) or None,
+            private_out_dir=private_out_dir,
+            out_dir=out_dir,
+            local=True if local_mode else None,
+        )
+
+    try:
+        text = dump_json(result)
+    except (TypeError, ValueError):
+        text = dump_json(
+            {
+                "passed": result.get("passed"),
+                "verdict": result.get("verdict"),
+                "status": result.get("status"),
+                "external_id": result.get("external_id"),
+                "lease_released": result.get("lease_released"),
+                "public_grade_payload": result.get("public_grade_payload"),
+            }
+        )
+    if out_path:
+        target = _write_text(out_path, text)
+        click.echo(f"wrote {target}")
+    if as_json:
+        click.echo(text, nl=False)
+    else:
+        click.echo(f"job-g step={step} verdict={result.get('verdict')} status={result.get('status')}")
+        if result.get("external_id"):
+            click.echo(f"external_id: {result.get('external_id')}")
+    if not result.get("passed"):
+        raise click.exceptions.Exit(1)
+
+
+@cli.command("release-lease")
+@click.option("--state", "--state-file", "state_path", required=True)
+@click.option("--fencing-token", "fencing_token", default=None)
+@click.option("--only-if-no-handoff", is_flag=True, default=False)
+@click.option("--job-status", "job_status", default=None)
+@click.option("--skip-job-g", "skip_job_g", is_flag=False, flag_value=True, default=False)
+@click.option("--out", "out_path", default=None, help="Write updated state here instead of the state file.")
+@click.option("--json", "as_json", is_flag=True, default=False)
+def release_lease_command(
+    state_path: str,
+    fencing_token: str | None,
+    only_if_no_handoff: bool,
+    job_status: str | None,
+    skip_job_g: bool,
+    out_path: str | None,
+    as_json: bool,
+) -> None:
+    """Release the CAS lease, optionally only when no Job G handoff occurred."""
+
+    from .ledger import release_lease, release_lease_if_no_handoff
+
+    state = _load(state_path, "state")
+    if not isinstance(state, dict):
+        _exit_fail("error: state must be a mapping")
+    token = fencing_token
+    if token is None or (isinstance(token, str) and not token.strip()):
+        _exit_fail("error: --fencing-token is required")
+    if only_if_no_handoff:
+        result = release_lease_if_no_handoff(
+            state,
+            token,
+            job_status=job_status or "failure",
+            skip_job_g=bool(skip_job_g),
+        )
+    else:
+        result = release_lease(state, token)
+    target = _write_state(out_path or state_path, state)
+    payload = {
+        "released": bool(result.get("released")),
+        "reason": result.get("reason"),
+        "retained_for_job_g": bool(result.get("retained_for_job_g", False)),
+        "state_path": str(target),
+    }
+    if as_json:
+        click.echo(dump_json(payload), nl=False)
+    else:
+        click.echo(f"wrote {target}")
+        click.echo(f"released: {payload['released']}")
+    if result.get("reason") == "FENCING_TOKEN_MISMATCH":
+        raise click.exceptions.Exit(1)
+
+
+@cli.command("run-red-proof")
+@click.option("--contract", "contract_path", required=True)
+@click.option("--config", "config_path", default=None)
+@click.option("--state", "--state-file", "state_path", default=None)
+@click.option("--repo-dir", "--workspace", "--sut-workspace", "workspace_dir", default=None)
+@click.option("--work-dir", "work_dir", default=None)
+@click.option("--out", "out_path", default=None)
+@click.option("--opaque-hashes", is_flag=True, default=False)
+@click.option("--regressions-dir", "regressions_dir", default=None)
+@click.option("--oracle-repo-dir", "oracle_repo_dir", default=None)
+@click.option("--engine-lock", "engine_lock_path", default=None)
+@click.option("--base-sha", "base_sha", default=None)
+@click.option("--main-sha", "main_sha", default=None)
+@click.option("--dataset-root", "dataset_roots", multiple=True)
+@click.option("--ephemeral-seed", "ephemeral_seed", default=None)
+@click.option("--local", "local_mode", is_flag=True, default=False)
+@click.option("--json", "as_json", is_flag=True, default=False)
+def run_red_proof_command(
+    contract_path: str,
+    config_path: str | None,
+    state_path: str | None,
+    workspace_dir: str | None,
+    work_dir: str | None,
+    out_path: str | None,
+    opaque_hashes: bool,
+    regressions_dir: str | None,
+    oracle_repo_dir: str | None,
+    engine_lock_path: str | None,
+    base_sha: str | None,
+    main_sha: str | None,
+    dataset_roots: tuple[str, ...],
+    ephemeral_seed: str | None,
+    local_mode: bool,
+    as_json: bool,
+) -> None:
+    """Run the build-first validate-contract Red Proof against target main."""
+
+    from .validate_contract_runner import run_build_first_validate_contract
+
+    contract = _load(contract_path, "contract")
+    config = _load(config_path, "config") if config_path else None
+    state = _load(state_path, "state") if state_path else None
+    try:
+        contract_bytes = pathlib.Path(contract_path).read_bytes()
+    except OSError:
+        contract_bytes = None
+    result = run_build_first_validate_contract(
+        contract if isinstance(contract, dict) else None,
+        config if isinstance(config, dict) else None,
+        contract_bytes=contract_bytes,
+        state=state if isinstance(state, dict) else None,
+        workspace_dir=workspace_dir,
+        base_sha=base_sha,
+        main_sha=main_sha,
+        regressions_dir=regressions_dir,
+        oracle_repo_dir=oracle_repo_dir,
+        engine_lock_path=engine_lock_path,
+        dataset_roots=list(dataset_roots) or None,
+        ephemeral_seed=ephemeral_seed,
+        opaque_hashes=opaque_hashes,
+        work_dir=work_dir,
+        local=True if local_mode else None,
+    )
+    try:
+        text = dump_json(result)
+    except (TypeError, ValueError):
+        text = dump_json({"passed": result.get("passed"), "verdict": result.get("verdict"), "violations": result.get("violations")})
+    if out_path:
+        target = _write_text(out_path, text)
+        click.echo(f"wrote {target}")
+    if as_json:
+        click.echo(text, nl=False)
+    else:
+        for item in result.get("violations") or []:
+            click.echo(f"FAIL {item.get('code')} {item.get('message')}")
+        if result.get("passed"):
+            click.echo("OK build-first red proof passed")
+    if not result.get("passed"):
+        raise click.exceptions.Exit(1)
+
+
+@cli.command("twin-serve")
+@click.option("--registry-model", "--model", "registry_model", required=True)
+@click.option("--vendor-schema", "vendor_schema", default=None)
+@click.option("--registry-base-dir", "registry_base_dir", default=None)
+@click.option("--uds-path", "--socket", "uds_path", default=None)
+@click.option("--data-host", "data_host", default="127.0.0.1", show_default=True)
+@click.option("--data-port", "data_port", type=int, default=None)
+@click.option("--hmac-secret", "hmac_secret", default=None)
+@click.option("--initial-scenario", "initial_scenario", default=None)
+@click.option("--once", is_flag=True, default=False, help="Start, report readiness, and stop.")
+def twin_serve_command(
+    registry_model: str,
+    vendor_schema: str | None,
+    registry_base_dir: str | None,
+    uds_path: str | None,
+    data_host: str,
+    data_port: int | None,
+    hmac_secret: str | None,
+    initial_scenario: str | None,
+    once: bool,
+) -> None:
+    """Serve a Digital Twin (UDS control plane + TCP data plane)."""
+
+    from .uds_twin import DigitalTwinServer
+
+    kwargs: dict[str, Any] = {}
+    if vendor_schema is not None:
+        kwargs["vendor_schema"] = vendor_schema
+    if uds_path is not None:
+        kwargs["uds_path"] = uds_path
+    if data_port is not None:
+        kwargs["data_port"] = data_port
+    if hmac_secret is not None:
+        kwargs["hmac_secret"] = hmac_secret
+    if initial_scenario is not None:
+        kwargs["initial_scenario"] = initial_scenario
+    server = DigitalTwinServer(
+        registry_model,
+        registry_base_dir=registry_base_dir,
+        data_host=data_host,
+        **kwargs,
+    )
+    with server:
+        click.echo(
+            f"twin ready: uds={server.uds_path} data={server.base_url} port={server.data_port}",
+            err=False,
+        )
+        if once:
+            return
+        try:
+            import threading
+
+            threading.Event().wait()
+        except KeyboardInterrupt:
+            return
+
+
+@cli.command("render-workflow")
+@click.argument("workflow_arg", required=False, default=None)
+@click.option(
+    "--kind",
+    "--workflow",
+    "kind_option",
+    default=None,
+    help="validate-contract or grade (overrides the positional argument).",
+)
+@click.option("--topology", type=click.Choice(["A", "B"]), default="A", show_default=True)
+@click.option("--oracle-env", "--environment", "oracle_env", default=None)
+@click.option("--out", "out_path", default=None)
+def render_workflow_command(
+    workflow_arg: str | None,
+    kind_option: str | None,
+    topology: str,
+    oracle_env: str | None,
+    out_path: str | None,
+) -> None:
+    """Render a canonical ORACLE_REPO workflow YAML to stdout or --out."""
+
+    from .validate_contract_runner import render_grade_workflow, render_validate_contract_workflow
+
+    kind_raw = (kind_option or workflow_arg or "validate-contract").strip().lower()
+    kind_raw = kind_raw.replace("_", "-")
+    if kind_raw.endswith(".yml"):
+        kind_raw = kind_raw[: -len(".yml")]
+    if kind_raw.endswith(".yaml"):
+        kind_raw = kind_raw[: -len(".yaml")]
+    if kind_raw in {"validate-contract", "validate", "contract"}:
+        text = render_validate_contract_workflow(topology=topology, oracle_env=oracle_env)
+    elif kind_raw == "grade":
+        text = render_grade_workflow(oracle_env=oracle_env)
+    else:
+        _exit_fail(f"error: unknown workflow {kind_raw!r}; expected validate-contract or grade")
+        return
+    if out_path:
+        target = _write_text(out_path, text)
+        click.echo(f"wrote {target}")
+    else:
+        click.echo(text, nl=False)
+
+
 @cli.command("redteam-selftest", hidden=True)
 @click.option("--cases", "cases_path", required=True)
 @click.option("--out", "out_path", required=True)

@@ -335,8 +335,8 @@ def run_redteam_selftest(
     results_file = out_root / "results.json"
     if results_file.is_symlink():
         results_file.unlink()
-    results_file.write_bytes(encoded)
     _assert_no_duplicate_keys(encoded)
+    results_file.write_bytes(encoded)
     return payload
 
 
