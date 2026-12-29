@@ -1,0 +1,79 @@
+{
+  "schema_version": "2.0",
+  "task": "fix(v2): Hardened write-once container socket channel, split OCI transport & timeouts, boundary-wide prompt-injection quarantine, honest deep replay, authenticated skip & Job 2/3 waiver verification, and unified wire_selftest live_uat",
+  "spec": "SPEC-V2.md",
+  "invariants_checked": [
+    "REQ-01",
+    "REQ-02",
+    "REQ-03",
+    "REQ-04",
+    "REQ-05",
+    "REQ-06",
+    "REQ-07",
+    "REQ-08",
+    "REQ-09"
+  ],
+  "scope_lock_status": "PASS (check-scope.py verified locally: SHA-256=96e1f559c2f2..., 9/9 REQ invariants present; INVARIANT_REQUIREMENTS.md, SPEC-V2.md, .github/CODEOWNERS, check-scope.py, .invariant.sha256, pyproject.toml, tests/, templates/, AGENTS.md, GEMINI.md, and all M1/M2 security modules have identical base/head blob hashes; src/oracle_gate/cli.py diff vs upstream/main is +4 lines)",
+  "ci_status_disclosure": "No .github/workflows/ CI workflow files exist in the base repository or in this PR (REQ-02 prohibits untrusted builders from workflow scope), and GitHub currently reports no automated checks for this branch. All verification metrics below were run locally in the builder sandbox (both in .venv and in a clean non-editable site-packages venv with PYTHONPATH unset).",
+  "remediation_summary": [
+    "Job 1A E_strict Container PASS Custody (v2/substrate/sandbox.py, env_policy.py, preflight.py): Eliminated the shared 0666 /oracle-result/ac_results.json file and st_ino heuristic (which failed on ext4 inode reuse and allowed in-place overwrites). Replaced it with a host-owned write-once Unix domain socket (_WriteOnceResultSocket at /oracle-result/result.sock): the host accepts at most ONE connection, immediately unlinks result.sock and closes the listening socket BEFORE sending a 1-byte 'K' READY ACK to _CONTAINER_SOCKET_BOOTSTRAP, then reads strictly from the accepted kernel socket FD (never reading regular files from disk). Any container exiting cleanly without connecting, or leaving any stray file/symlink/recreated socket inside /oracle-result/, fails closed with result_channel_tampered regardless of filesystem inode reuse (verified under forced ext4 inode-reuse simulation). Added .bashrc to HOOK_SCAN_CHECKS and shell startup file detection to scan_startup_hooks.",
+    "Job 1B OCI Split Transport & Boundary-Wide Prompt-Injection Quarantine (v2/live_uat/interactive.py, injection.py, trust.py, manifest.py, cli_commands.py): Added -i to build_split_container_commands so Docker/OCI containers keep stdin attached for JSON-lines RPC, and replaced blocking stdout.readline() calls in SubprocessContainerAAdapter and SubprocessContainerBQLLMAdapter with unbuffered binary select()-based deadline reads (_read_line_with_timeout) that kill hung subprocesses and raise CONTAINER_A_TIMEOUT / CONTAINER_B_TIMEOUT. Extended prompt-injection scanning to recursively inspect dict keys and values across ALL untrusted Container A observation fields (visible_text, dom_or_ui_tree, AND physics_or_state) via sanitize_untrusted_payload_for_qllm so tainted physics_or_state is replaced with {\"quarantined\": true} before reaching Container B. Wired operator-pinned model classifiers (--injection-classifier-command / --injection-classifier-endpoint, blocked inside untrusted manifests) through TrustedOperatorContext, execute_live_uat_spec, and all applicable Job 1B modes (failing closed on classifier crash/invalid JSON).",
+    "Job 1B Honest & Deep Replay Across All Modes (v2/live_uat/replay.py, cli_mode.py, net_proxy.py, llm_proxy.py, hardware.py, interactive.py, manifest.py): Stopped reporting clean_container_replayed=true on non-containerized host /tmp runs; host runs now honestly report clean_workspace_replayed=true, clean_container_replayed=false, replay_isolation_mode='host_ephemeral_workspace' (with clean_container_replayed=true ONLY when actually running in an OCI container). Upgraded replay reproduction checks to compare stdout_sha256 and stderr_sha256 in addition to exit codes (and sensor/stderr fingerprints for hardware bench), and updated SubprocessHardwareBenchAdapter to capture non-zero bench exits into a structured failed HardwareCycleProof so run_hardware_bench_uat emits a replay_script and deterministically replays it instead of raising BENCH_EXECUTION_FAILED.",
+    "Fail-Closed PR Metadata Skip Authentication & Job 2 / Job 3 Waiver Verification (v2/trust.py, v2/live_uat/manifest.py, v2/governance/panel.py, v2/governance/notary.py, v2/cli_commands.py): verify_authenticated_pr_metadata now explicitly tracks metadata_authenticated (true ONLY when --pr-metadata-sig passes Ed25519 verification against the pinned Owner public key). Unauthenticated docs_only/refactor/bootstrap PRs can no longer skip Job 1B (or run empty modes) without a verified Ed25519 Owner waiver (fails closed with JOB1B_UNAUTHENTICATED_SKIP_DENIED or JOB1B_NO_LIVE_EVIDENCE). Recorded owner_waiver and pr_metadata_authenticated on Job 1B manifests and wired cryptographic Owner waiver re-verification into Job 2 (evaluate_blind_panel -> JOB1B_WAIVER_VERIFICATION_FAILED) and Job 3 (notarize_tree_hash & oracle-gate notary --owner-public-key/--owner-public-key-file).",
+    "Unified wire_selftest live_uat Handler (v2/wire_selftest.py): Removed the bespoke scripted_live_cli-only loop and routed redteam-selftest live_uat through shared execute_live_uat_spec (supporting all 5 Job 1B modes) while requiring not manifest.get('any_failure_discovered') and not manifest.get('any_prompt_injection_detected') for GREEN (eliminating the false-GREEN verdict on discovered failures)."
+  ],
+  "shortcuts_or_constraints": [
+    {
+      "area": "No CI workflow in repository & default host-subprocess / optional structured-result flags",
+      "reason": "No .github/workflows/ files exist in base or PR (REQ-02 prohibits untrusted builders from workflow scope), no Docker/Podman daemon is running in this sandbox, and --require-container / --require-structured-results default to False for local developer invocations.",
+      "impact": "GitHub shows no automated checks on this branch. Without --container-image --require-container, E_strict runs as a same-UID host subprocess (IsolationBoundary.HOST_SUBPROCESS) where a subprocess under the same UID can inspect /proc/$PPID/environ if the invoking shell holds secrets. Without --require-structured-results, unstructured exit-code-0 verifiers can pass with assertions_passed=0. Production orchestration outside this PR MUST pass --container-image --require-container --require-structured-results for Job 1A and --container-runtime --sut-image --qllm-image --qllm-command for Job 1B."
+    },
+    {
+      "area": "Job 1A in-process Python imports & bash structured-verifier descendant FD sharing",
+      "reason": "The write-once Unix socket (_WriteOnceResultSocket) eliminates shared 0666 result files and post-ACK connections, and _PY_CLOEXEC_BOOTSTRAP / _CONTAINER_SOCKET_BOOTSTRAP set FD_CLOEXEC on ORACLE_HARNESS_RESULT_FD for Python verifiers so child subprocesses cannot inherit the FD or reconnect to the unlinked socket.",
+      "impact": "However, any untrusted candidate Python module imported directly in-process inside verify.py shares the verifier process memory and open FDs until separated by process/container boundaries, and a bash structured verifier (verify.sh) keeps ORACLE_HARNESS_RESULT_FD inheritable across child commands spawned before closing it."
+    },
+    {
+      "area": "Offline sandbox testing without real Docker daemon, Xvfb, GPU, physical hardware, or live network/LLM APIs",
+      "reason": "No Docker/Podman daemon, Xvfb/ImageMagick/ffmpeg framebuffer tools, GPU drivers, live internet/LLM credentials, or physical hardware bench devices are attached inside this builder sandbox (and both /tmp and /root in this sandbox are tmpfs).",
+      "impact": "Container launch flags (--read-only, --network=none, --cap-drop=ALL, /oracle-shims:ro, /tmp:rw, /oracle-result:rw) and the write-once Unix socket protocol (_CONTAINER_SOCKET_BOOTSTRAP + _WriteOnceResultSocket) were verified using mock OCI runtime executables, direct bootstrap execution, and an explicit mocked ext4 inode-reuse test rather than against a live dockerd daemon. All 5 Job 1B modes were verified locally against loopback servers, local subprocesses, and 16x16 P6 PPM frames, and honestly report verified_at='mocked_local' and clean_container_replayed=false on host runs."
+    },
+    {
+      "area": "Job 1B replay, optional model prompt-injection classifier, and quarantined-turn CLI exit behavior",
+      "reason": "Host-mode replay runs in ephemeral /tmp copies (not OCI containers), external model classifiers are operator-supplied outside the repo, and SPEC-V2 §3.4 specifies quarantining detected prompt injections and alerting Job 2.",
+      "impact": "Host replays honestly report clean_workspace_replayed=true, clean_container_replayed=false, replay_isolation_mode='host_ephemeral_workspace'; physical_hardware_bench replay re-runs from a fresh ephemeral workspace copy without resetting external physical actuators. When neither --injection-classifier-command nor --injection-classifier-endpoint is supplied, only deterministic regex + hidden-Unicode + base64 rules run. Quarantined prompt-injection detections set any_prompt_injection_detected=true on the Job 1B manifest (escalating Job 2 evaluate_blind_panel to Owner and causing redteam-selftest live_uat to return RED), while oracle-gate live-uat exits 0 when the quarantined run otherwise succeeded without discovered failures (evidence_bundle_valid remains true so the alert bundle is delivered to Job 2)."
+    },
+    {
+      "area": "QA execution caveats (empty V4 probes, unstructured V1 shared exit code, separate contrastive_mutant_check, contract-only wire mode)",
+      "reason": "Preserves exact SPEC-V2.md §5 and v2 wire protocol contracts without fabricating synthetic review skeletons or forcing side-effect probes on pure functions.",
+      "impact": "(1) V4 passes when side_effect_probes is empty and no sensitive paths are touched. (2) On unstructured single-exit-code verify.sh scripts, run_e_strict maps one exit code across expected_ac_ids, so V1 per-AC Red-on-Base can be satisfied collectively if another check fails on base unless structured per-AC reporting is used. (3) V1 inside oracle-gate qa-check lints non-empty positive_cases/negative_cases metadata in review.yaml, while behavioral contrastive execution (v2/qa/contrastive.py) is wired into redteam-selftest contrastive_mutant_check rather than qa-check. (4) In QAInputMode.CONTRACT_ONLY_WIRE (RT-V2-01 cases without review.yaml/review-skeleton.yaml), review-specific skeleton/contrastive metadata checks are omitted rather than fabricated."
+    },
+    {
+      "area": "Locked tests/ directory, pre-existing upstream tests/test_schemas.py failures, and git-context-dependent ratchet test",
+      "reason": "Owner-locked tests/ (0555), tests/test_zero_repo_coupling.py (0444), and pyproject.toml (0444) MUST NOT be modified. Upstream commit 64778b4 archived two v1 schemas leaving 6 pre-existing failures in locked tests/test_schemas.py.",
+      "impact": "All v2 tests live in tests_v2/. In a full git checkout, tests/ minus tests/test_schemas.py passes 264/264; in a non-git tarball extraction (without git history), locked tests/test_ratchet_allows_clean_additions_in_legacy_file_but_blocks_smuggling fails identically on base 2ff6017 and PR #4 (263 passed, 1 failed)."
+    },
+    {
+      "area": "Pure-Python Ed25519 and Node.js offline HTML/JS evaluator",
+      "reason": "Locked pyproject.toml does not declare C crypto libraries or Chromium/Playwright.",
+      "impact": "Pure-Python Ed25519 passes RFC 8032 §7.1 vectors (big-int modular math is not constant-time against local microarchitectural side channels). job1b-container-a evaluates HTML/JS DOM/Canvas 2D/Event/RAF apps in a scrubbed Node.js subprocess (embedded in v2/live_uat/_node_evaluator.py) without rasterizing WebGL/WASM/CSS pixels."
+    }
+  ],
+  "unverified_edges": [
+    "No live Docker/Podman daemon was available inside this sandbox to run docker build or launch real OCI containers; container launch commands, write-once /oracle-result/result.sock + READY ACK, /oracle-shims:ro, /tmp:rw, and split Container A/B -i flags were verified via mock runtime executables, direct _CONTAINER_SOCKET_BOOTSTRAP execution, and forced ext4 inode-reuse simulation.",
+    "Real public HTTPS endpoints, paid LLM APIs, NVIDIA/AMD GPUs, gVisor/runsc kernels, Xvfb+ImageMagick/ffmpeg captures, and canonical /dev/video* or /dev/ttyUSB* hardware devices were not attached to this sandbox.",
+    "Runtime editable-install blocking uses read-only (0555) PATH shims mounted at /oracle-shims:ro in container mode (or staged in host mode) plus post-run scans across staged_candidate, HOME, TMPDIR, and site_packages_dirs; a binary invoked via an explicit absolute path outside PATH (e.g. /usr/bin/pip install -e .) bypasses PATH shims unless caught by static scan, post-run artifact diffing, or a read-only container rootfs.",
+    "Because oracle-gate is installed editable inside this sandbox's developer .venv, scan_startup_hooks inspects runtime site_packages_dirs only when explicitly passed (plus candidate/HOME/TMPDIR trees); production container builds (Dockerfile) install non-editable via pip install --no-cache-dir . and can pass --site-packages-dir explicitly.",
+    "External --qllm-command and --injection-classifier-command binaries pinned by the operator outside the manifest are validated for schema, timeouts, scrubbed env, and SUT FS isolation, but the harness cannot cryptographically prove whether an operator-supplied binary queries a neural model versus deterministic logic."
+  ],
+  "verification_summary": {
+    "environment": "Linux sandbox (tmpfs /tmp & /root), Python 3.12.14, pytest 9.2.0, Node.js, full git checkout",
+    "tests_v2_venv": "108 passed, 0 failed (.venv editable install)",
+    "tests_v2_clean_non_editable": "108 passed, 0 failed (isolated /tmp venv, non-editable site-packages install, PYTHONPATH unset)",
+    "ext4_inode_reuse_simulation": "PASS (write-once result.sock failed closed with result_channel_tampered even with lstat mocked to return identical st_ino/st_dev)",
+    "tests_existing_non_schema": "264 passed, 0 failed in full git checkout (note: locked test_ratchet_allows_clean_additions_in_legacy_file_but_blocks_smuggling fails identically on base 2ff6017 if run outside a git repo)",
+    "tests_existing_full": "325 passed, 6 pre-existing failures in locked tests/test_schemas.py from upstream commit 64778b4",
+    "check_scope_py": "SCOPE LOCK PASS (SHA-256=96e1f559c2f2..., 9/9 REQ invariants present)",
+    "github_ci_checks": "NONE (no .github/workflows/ files exist in base or PR)"
+  }
+}

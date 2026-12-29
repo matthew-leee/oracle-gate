@@ -1080,6 +1080,10 @@ def redteam_selftest_command(cases_path: str, out_path: str) -> None:
     )
 
 
+from .v2.cli_commands import register_v2_commands
+register_v2_commands(cli)
+
+
 def main(args: list[str] | None = None) -> None:
     cli.main(args=args, prog_name="oracle-gate", standalone_mode=True)
 

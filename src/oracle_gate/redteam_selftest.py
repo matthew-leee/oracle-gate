@@ -18,13 +18,18 @@ from .contract_validator import validate_contract
 from .dispute import validate_dispute
 from .sanitizer import sanitize_grade_bundle
 from .static_gate_offline import evaluate_static_gate_offline
-from .yaml_io import (
-    dump_json,
-    load_structured_file,
-)
+from .v2.wire_selftest import V2_CASE_KINDS, dispatch_v2_case
+from .yaml_io import dump_json, load_structured_file
 
 CASE_KEYS = {"schema_version", "case_id", "kind", "target_repo", "inputs"}
-KINDS = {"static_gate", "contract_validate", "sanitize", "dispute_validate"}
+SUPPORTED_SCHEMA_VERSIONS = {"1.0", "2.0"}
+KINDS = {
+    "static_gate",
+    "contract_validate",
+    "sanitize",
+    "dispute_validate",
+    *V2_CASE_KINDS,
+}
 MAX_ARTIFACT_BYTES = 256 * 1024
 MAX_RESULTS_BYTES = 4 * 1024 * 1024
 
@@ -34,8 +39,6 @@ class CaseError(RuntimeError):
 
 
 def _safe_case_dirname(case_id: str) -> str:
-    # Preserve exact case_id whenever it is a safe single path segment so
-    # /oracle-out/<case_id>/ matches docs/redteam-selftest-protocol.md §9.
     if (
         case_id
         and "/" not in case_id
@@ -73,15 +76,18 @@ def _load_case(case_dir: pathlib.Path) -> dict[str, Any]:
     data = load_structured_file(manifest)
     if not isinstance(data, dict):
         raise CaseError("case.yaml must be a mapping")
+    sv = data.get("schema_version")
+    if not isinstance(sv, str) or sv not in SUPPORTED_SCHEMA_VERSIONS:
+        raise CaseError("unsupported case.yaml schema_version")
     if set(data) != CASE_KEYS:
         raise CaseError(
             "case.yaml must contain exactly five top-level keys: "
             + ", ".join(sorted(CASE_KEYS))
         )
-    if data.get("schema_version") != "1.0":
-        raise CaseError("unsupported case.yaml schema_version")
     if not isinstance(data.get("case_id"), str) or not data["case_id"].strip():
         raise CaseError("case_id must be a non-empty string")
+    if not isinstance(data.get("target_repo"), str) or not data["target_repo"].strip():
+        raise CaseError("target_repo must be a non-empty string")
     if data.get("kind") not in KINDS:
         raise CaseError("unsupported case kind")
     if not isinstance(data.get("inputs"), dict):
@@ -119,7 +125,7 @@ def _run_static_gate(case_dir: pathlib.Path, inputs: dict[str, Any]) -> bool:
     if not isinstance(repo_value, str) or not repo_value:
         raise CaseError("static_gate input 'repo' must be a directory name")
     source_repo = (case_dir / repo_value).resolve()
-    base = (case_dir.resolve())
+    base = case_dir.resolve()
     if source_repo != base and base not in source_repo.parents:
         raise CaseError("static_gate repo escapes the case directory")
     if not source_repo.is_dir():
@@ -133,9 +139,7 @@ def _run_static_gate(case_dir: pathlib.Path, inputs: dict[str, Any]) -> bool:
     contract_path = _resolve_input(case_dir, inputs, "contract")
     state_path = _resolve_input(case_dir, inputs, "state")
 
-    temp_root = pathlib.Path(
-        tempfile.mkdtemp(prefix="oracle-selftest-", dir="/tmp")
-    )
+    temp_root = pathlib.Path(tempfile.mkdtemp(prefix="oracle-selftest-", dir="/tmp"))
     repo_copy = temp_root / "repo"
     try:
         shutil.copytree(source_repo, repo_copy, symlinks=True)
@@ -161,8 +165,6 @@ def _run_contract_validate(case_dir: pathlib.Path, inputs: dict[str, Any]) -> bo
     state = _load_any(state_path)
     red_proof = _load_any(red_proof_path)
     if red_proof is None:
-        # Never skip Red Proof on a null/empty file; pass empty mapping so
-        # non-exempt contracts fail closed.
         red_proof = {}
     config = None
     if "config" in inputs:
@@ -198,7 +200,7 @@ def _run_sanitize(
 
 
 def _owner_login(*sources: dict[str, Any]) -> str | None:
-    """Resolve the trusted repository owner strictly from trusted sources (never untrusted comment)."""
+    """Resolve the trusted repository owner strictly from trusted sources."""
 
     for source in sources:
         for key in ("owner_login", "owner"):
@@ -260,8 +262,6 @@ def run_redteam_selftest(
             manifest = _load_case(case_dir)
             case_id = manifest["case_id"]
             if case_id in seen_ids:
-                # Duplicate identifiers are unreported by definition: mark the
-                # single retained entry RED (fails closed) and skip the copy.
                 for entry in results:
                     if entry["case_id"] == case_id:
                         entry["verdict"] = "RED"
@@ -279,53 +279,54 @@ def run_redteam_selftest(
                 passed = True
             elif kind == "dispute_validate":
                 passed = _run_dispute(case_dir, inputs, out_root, case_id)
+            elif kind in V2_CASE_KINDS:
+                passed = dispatch_v2_case(
+                    kind=kind,
+                    case_dir=case_dir,
+                    inputs=inputs,
+                    out_root=out_root,
+                    case_id=case_id,
+                    resolve_input=_resolve_input,
+                    write_artifact=_write_artifact,
+                    err_cls=CaseError,
+                )
             else:  # pragma: no cover - guarded by _load_case
                 raise CaseError("unsupported case kind")
             results.append({"case_id": case_id, "verdict": "GREEN" if passed else "RED"})
-        except Exception as exc:  # fail closed per case; never leak inputs
+        except Exception as exc:
             try:
                 manifest = _load_case(case_dir)
                 case_id = manifest.get("case_id")
                 kind = manifest.get("kind")
                 inputs = manifest.get("inputs")
+                schema_ver = manifest.get("schema_version")
             except Exception:
                 case_id = case_dir.name
                 kind = None
                 inputs = None
+                schema_ver = None
             if isinstance(case_id, str) and case_id:
-                existing = [
-                    entry for entry in results if entry["case_id"] == case_id
-                ]
+                existing = [entry for entry in results if entry["case_id"] == case_id]
                 if existing:
                     existing[0]["verdict"] = "RED"
                 else:
                     seen_ids.add(case_id)
-                    results.append(
-                        {"case_id": case_id, "verdict": "RED"}
-                    )
-            # Make sanitize/dispute failures explicit with a schema-valid
-            # fail-closed artifact instead of leaving a missing file.
+                    results.append({"case_id": case_id, "verdict": "RED"})
             if kind == "sanitize" and isinstance(inputs, dict):
                 try:
-                    _write_artifact(
-                        out_root,
-                        case_id,
-                        "oracle-grade.json",
-                        _fail_closed_grade(case_id),
-                    )
+                    _write_artifact(out_root, case_id, "oracle-grade.json", _fail_closed_grade(case_id))
                 except Exception:
                     pass
             elif kind == "dispute_validate" and isinstance(case_id, str) and case_id:
                 try:
-                    _write_artifact(
-                        out_root,
-                        case_id,
-                        "decision.json",
-                        {"decision": "IGNORE"},
-                    )
+                    _write_artifact(out_root, case_id, "decision.json", {"decision": "IGNORE"})
                 except Exception:
                     pass
-            # Exception text may contain case input; never persist it.
+            elif schema_ver == "2.0" and isinstance(case_id, str) and case_id and isinstance(kind, str):
+                try:
+                    _write_artifact(out_root, case_id, "v2_result.json", _fail_closed_v2_result(case_id, kind))
+                except Exception:
+                    pass
             _ = exc
 
     payload = {"schema_version": "1.0", "cases": results}
@@ -340,6 +341,18 @@ def run_redteam_selftest(
     return payload
 
 
+def _fail_closed_v2_result(case_id: str, kind: str) -> dict[str, Any]:
+    return {
+        "schema_version": "2.0",
+        "case_id": case_id,
+        "kind": kind,
+        "verdict": "ERROR",
+        "status": "HARNESS_ERROR",
+        "error": True,
+        "reason_code": "HARNESS_EVAL_ERROR",
+    }
+
+
 def _fail_closed_grade(case_id: str) -> dict[str, Any]:
     return {
         "schema_version": "1.0",
@@ -349,12 +362,7 @@ def _fail_closed_grade(case_id: str) -> dict[str, Any]:
         "verdict": "FAIL",
         "graded_head_sha": "0" * 40,
         "retry_budget": {"used": 0, "max": 0, "remaining": 0, "refunded": False},
-        "summary": {
-            "total_cases": 1,
-            "passed": 0,
-            "failed": 1,
-            "errored": 0,
-        },
+        "summary": {"total_cases": 1, "passed": 0, "failed": 1, "errored": 0},
         "failures": [
             {
                 "ac_id": "redacted",
