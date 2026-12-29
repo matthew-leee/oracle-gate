@@ -1,0 +1,214 @@
+# ============================================================================
+# dispatch-oracle.yml — Zero-Secret Doorbell to Private Vault oracle-verify.yml
+# ============================================================================
+# GitHub Free compatible:
+#   - ZERO paid GitHub Environments (`environment:` is forbidden everywhere).
+#   - ZERO workflow-level `secrets.*` in top-level `env:`.
+#   - ZERO `actions/checkout` — NEVER checks out or executes untrusted PR code!
+#   - Domain-agnostic template (REQ-01): drop into any target repository under
+#     `.github/workflows/dispatch-oracle.yml` and configure:
+#       * Repository variable: `vars.ORACLE_REPO` (e.g. `owner/project-oracles`)
+#       * Repository secret:   `secrets.ORACLE_DISPATCH_TOKEN` (fine-grained PAT
+#         scoped STRICTLY to `Actions: write` on `ORACLE_REPO` ONLY — zero access
+#         to Judge keys, Vault writes, or target-repo write permissions!)
+#
+# Security Guarantees:
+#   - Runs strictly from the protected default branch (`pull_request_target`
+#     metadata-only doorbell + Owner `workflow_dispatch`), NEVER touching the
+#     untrusted Fork PR working tree, PR title, PR body, branch name, or
+#     commit messages.
+#   - Validates `pr_number`, `base_sha`, `head_sha`, `target_repo`, and
+#     `ORACLE_REPO` fail-closed before invoking `workflow_dispatch`.
+#   - Exposes `secrets.ORACLE_DISPATCH_TOKEN` ONLY inside the single final API
+#     doorbell step.
+# ============================================================================
+name: Dispatch Oracle Verification
+
+on:
+  pull_request_target:
+    branches: ["main"]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull request number to verify (digits only)"
+        required: true
+        type: string
+      task_id:
+        description: "Optional Vault task_id override"
+        required: false
+        default: ""
+        type: string
+      change_type:
+        description: "Change type ('auto' resolves from Vault review.yaml)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - feature
+          - bugfix
+          - refactor
+          - docs_only
+          - bootstrap
+      runner_profile:
+        description: "REQ-09 runner profile (hosted_cpu | private_gpu | gvisor_sandbox)"
+        required: false
+        default: "hosted_cpu"
+        type: choice
+        options:
+          - hosted_cpu
+          - private_gpu
+          - gvisor_sandbox
+      owner_waiver_path:
+        description: "Optional Vault-relative path to Ed25519 Owner-signed Job 1B waiver JSON"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: dispatch-oracle-${{ github.event.pull_request.number || inputs.pr_number || github.run_id }}
+  cancel-in-progress: false
+
+# Strictly zero secrets.* at workflow level.
+env:
+  ORACLE_WORKFLOW_FILE: "oracle-verify.yml"
+
+jobs:
+  ring_oracle_doorbell:
+    name: dispatch-oracle-verify
+    if: >-
+      (github.event_name == 'pull_request_target' && !github.event.pull_request.draft) ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Resolve and validate PR coordinates via GitHub API (NO checkout, zero custom secrets)
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_REPO: ${{ github.repository }}
+          EVT_PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EVT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          IN_PR_NUMBER: ${{ inputs.pr_number }}
+          IN_TASK_ID: ${{ inputs.task_id }}
+          IN_CHANGE_TYPE: ${{ inputs.change_type }}
+          IN_RUNNER_PROFILE: ${{ inputs.runner_profile }}
+          IN_OWNER_WAIVER_PATH: ${{ inputs.owner_waiver_path }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request_target" ]; then
+            PR_NUMBER="$EVT_PR_NUMBER"
+            BASE_SHA="$EVT_BASE_SHA"
+            HEAD_SHA="$EVT_HEAD_SHA"
+            TASK_ID=""
+            CHANGE_TYPE="auto"
+            RUNNER_PROFILE="hosted_cpu"
+            OWNER_WAIVER_PATH=""
+          else
+            PR_NUMBER="$IN_PR_NUMBER"
+            if [[ ! "$PR_NUMBER" =~ ^[0-9]{1,10}$ ]]; then
+              echo "::error::INVALID_PR_NUMBER: must be 1-10 digits"
+              exit 1
+            fi
+            PR_JSON="$(gh api "repos/${TARGET_REPO}/pulls/${PR_NUMBER}")"
+            PR_STATE="$(printf '%s' "$PR_JSON" | jq -r '.state // ""')"
+            if [ "$PR_STATE" != "open" ]; then
+              echo "::error::PR_NOT_OPEN: PR #${PR_NUMBER} state=${PR_STATE}"
+              exit 1
+            fi
+            BASE_SHA="$(printf '%s' "$PR_JSON" | jq -r '.base.sha // ""')"
+            HEAD_SHA="$(printf '%s' "$PR_JSON" | jq -r '.head.sha // ""')"
+            TASK_ID="$IN_TASK_ID"
+            CHANGE_TYPE="${IN_CHANGE_TYPE:-auto}"
+            RUNNER_PROFILE="${IN_RUNNER_PROFILE:-hosted_cpu}"
+            OWNER_WAIVER_PATH="$IN_OWNER_WAIVER_PATH"
+          fi
+
+          # Fail-closed strict validation of all forwarded coordinates (never forward PR prose/branch names).
+          if [[ ! "$TARGET_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::INVALID_TARGET_REPO"
+            exit 1
+          fi
+          if [[ ! "$PR_NUMBER" =~ ^[0-9]{1,10}$ ]]; then
+            echo "::error::INVALID_PR_NUMBER"
+            exit 1
+          fi
+          if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            echo "::error::INVALID_BASE_SHA"
+            exit 1
+          fi
+          if [[ ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || [ "$HEAD_SHA" = "0000000000000000000000000000000000000000" ]; then
+            echo "::error::INVALID_HEAD_SHA"
+            exit 1
+          fi
+          if [ -n "$TASK_ID" ] && [[ ! "$TASK_ID" =~ ^[A-Za-z0-9._-]{1,128}$ ]]; then
+            echo "::error::INVALID_TASK_ID"
+            exit 1
+          fi
+          if [ -n "$OWNER_WAIVER_PATH" ]; then
+            case "$OWNER_WAIVER_PATH" in
+              /*|*".."*) echo "::error::INVALID_OWNER_WAIVER_PATH"; exit 1 ;;
+            esac
+          fi
+
+          {
+            echo "target_repo=${TARGET_REPO}"
+            echo "pr_number=${PR_NUMBER}"
+            echo "base_sha=${BASE_SHA}"
+            echo "head_sha=${HEAD_SHA}"
+            echo "task_id=${TASK_ID}"
+            echo "change_type=${CHANGE_TYPE}"
+            echo "runner_profile=${RUNNER_PROFILE}"
+            echo "owner_waiver_path=${OWNER_WAIVER_PATH}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Validated PR #${PR_NUMBER} (${BASE_SHA:0:12}..${HEAD_SHA:0:12}) without checking out untrusted PR code"
+
+      - name: Ring private Vault oracle-verify.yml doorbell (ORACLE_DISPATCH_TOKEN ONLY)
+        env:
+          # Narrow Actions:write doorbell PAT scoped solely to the private Vault repo.
+          GH_TOKEN: ${{ secrets.ORACLE_DISPATCH_TOKEN }}
+          ORACLE_REPO: ${{ vars.ORACLE_REPO }}
+          ORACLE_REF: ${{ vars.ORACLE_REPO_REF }}
+          TARGET_REPO: ${{ steps.resolve.outputs.target_repo }}
+          PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
+          BASE_SHA: ${{ steps.resolve.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.resolve.outputs.head_sha }}
+          TASK_ID: ${{ steps.resolve.outputs.task_id }}
+          CHANGE_TYPE: ${{ steps.resolve.outputs.change_type }}
+          RUNNER_PROFILE: ${{ steps.resolve.outputs.runner_profile }}
+          OWNER_WAIVER_PATH: ${{ steps.resolve.outputs.owner_waiver_path }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::MISSING_ORACLE_DISPATCH_TOKEN: configure narrow Actions:write secret ORACLE_DISPATCH_TOKEN"
+            exit 1
+          fi
+          if [[ ! "${ORACLE_REPO:-}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::INVALID_OR_MISSING_ORACLE_REPO: set repository variable vars.ORACLE_REPO (owner/repo)"
+            exit 1
+          fi
+          REF="${ORACLE_REF:-main}"
+          if [[ ! "$REF" =~ ^[A-Za-z0-9._/-]{1,128}$ ]]; then
+            echo "::error::INVALID_ORACLE_REF"
+            exit 1
+          fi
+
+          gh api --method POST "/repos/${ORACLE_REPO}/actions/workflows/${ORACLE_WORKFLOW_FILE}/dispatches" \
+            -f "ref=${REF}" \
+            -f "inputs[target_repo]=${TARGET_REPO}" \
+            -f "inputs[pr_number]=${PR_NUMBER}" \
+            -f "inputs[base_sha]=${BASE_SHA}" \
+            -f "inputs[head_sha]=${HEAD_SHA}" \
+            -f "inputs[task_id]=${TASK_ID}" \
+            -f "inputs[change_type]=${CHANGE_TYPE}" \
+            -f "inputs[runner_profile]=${RUNNER_PROFILE}" \
+            -f "inputs[owner_waiver_path]=${OWNER_WAIVER_PATH}"
+
+          echo "Dispatched ${ORACLE_REPO}/${ORACLE_WORKFLOW_FILE}@${REF} for ${TARGET_REPO}#${PR_NUMBER} (${HEAD_SHA:0:12})"
