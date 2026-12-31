@@ -319,6 +319,10 @@ V2_SCHEMAS: dict[str, dict[str, Any]] = {
             "journal_head_sha256": {"type": ["string", "null"]},
             "journal_entries": {"type": "integer", "minimum": 0},
             "owner_action_required": {"const": True},
+            "packet_sig": {
+                "type": "string",
+                "pattern": "^(hmac-sha256:[0-9a-f]{64}|ed25519:[0-9a-fA-F+/=]{32,})$",
+            },
         },
     },
     "docs-pack-manifest": {

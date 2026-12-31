@@ -8,6 +8,10 @@
 #   - Domain-agnostic template (REQ-01): drop into any target repository under
 #     `.github/workflows/dispatch-oracle.yml` and configure:
 #       * Repository variable: `vars.ORACLE_REPO` (e.g. `owner/project-oracles`)
+#       * Optional variable:   `vars.ALLOWED_PR_AUTHORS` (comma-separated logins;
+#         defaults to repository owner + optional `vars.BOT_USER` so random
+#         third-party PRs on public repos cannot spam Vault runs)
+#       * Optional variable:   `vars.BOT_USER` (trusted Builder bot login)
 #       * Repository secret:   `secrets.ORACLE_DISPATCH_TOKEN` (fine-grained PAT
 #         scoped STRICTLY to `Actions: write` on `ORACLE_REPO` ONLY — zero access
 #         to Judge keys, Vault writes, or target-repo write permissions!)
@@ -15,10 +19,13 @@
 # Security Guarantees:
 #   - Runs strictly from the protected default branch (`pull_request_target`
 #     metadata-only doorbell + Owner `workflow_dispatch`), NEVER touching the
-#     untrusted Fork PR working tree, PR title, PR body, branch name, or
-#     commit messages.
-#   - Validates `pr_number`, `base_sha`, `head_sha`, `target_repo`, and
-#     `ORACLE_REPO` fail-closed before invoking `workflow_dispatch`.
+#     untrusted Fork PR working tree, PR title, PR body, or commit messages.
+#   - On `pull_request_target`, enforces strict author allowlisting before
+#     exposing `secrets.ORACLE_DISPATCH_TOKEN`.
+#   - Validates `pr_number`, `base_sha`, `head_sha`, `head_ref`, `head_owner`,
+#     `target_repo`, and `ORACLE_REPO` fail-closed before invoking
+#     `workflow_dispatch` so Vault can resolve `TASK_ID` deterministically via
+#     `tasks/branch-bindings.json` without manual per-PR steps.
 #   - Exposes `secrets.ORACLE_DISPATCH_TOKEN` ONLY inside the single final API
 #     doorbell step.
 # ============================================================================
@@ -93,9 +100,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           TARGET_REPO: ${{ github.repository }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          ALLOWED_PR_AUTHORS: ${{ vars.ALLOWED_PR_AUTHORS }}
+          BOT_USER: ${{ vars.BOT_USER }}
           EVT_PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVT_PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           EVT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           EVT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EVT_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          EVT_HEAD_OWNER: ${{ github.event.pull_request.head.repo.owner.login }}
           IN_PR_NUMBER: ${{ inputs.pr_number }}
           IN_TASK_ID: ${{ inputs.task_id }}
           IN_CHANGE_TYPE: ${{ inputs.change_type }}
@@ -103,10 +116,69 @@ jobs:
           IN_OWNER_WAIVER_PATH: ${{ inputs.owner_waiver_path }}
         run: |
           set -euo pipefail
+
+          is_valid_login() {
+            [[ "$1" =~ ^[A-Za-z0-9-]+(\[bot\])?$ ]]
+          }
+
           if [ "$EVENT_NAME" = "pull_request_target" ]; then
+            # Fail closed on empty or unexpected PR author login.
+            if [ -z "${EVT_PR_AUTHOR:-}" ] || ! is_valid_login "$EVT_PR_AUTHOR"; then
+              echo "::error::INVALID_PR_AUTHOR: empty or unexpected pull_request.user.login"
+              exit 1
+            fi
+
+            ALLOWLIST=()
+            if [ -n "${ALLOWED_PR_AUTHORS:-}" ]; then
+              RAW_ALLOW="${ALLOWED_PR_AUTHORS//,/ }"
+              for entry in $RAW_ALLOW; do
+                if ! is_valid_login "$entry"; then
+                  echo "::error::INVALID_ALLOWED_PR_AUTHORS: invalid login entry"
+                  exit 1
+                fi
+                ALLOWLIST+=("$entry")
+              done
+            else
+              if [ -z "${REPO_OWNER:-}" ] || [[ ! "$REPO_OWNER" =~ ^[A-Za-z0-9-]+$ ]]; then
+                echo "::error::INVALID_REPO_OWNER: missing or invalid repository owner"
+                exit 1
+              fi
+              ALLOWLIST+=("$REPO_OWNER")
+              if [ -n "${BOT_USER:-}" ]; then
+                if ! is_valid_login "$BOT_USER"; then
+                  echo "::error::INVALID_BOT_USER: invalid vars.BOT_USER login"
+                  exit 1
+                fi
+                ALLOWLIST+=("$BOT_USER")
+              fi
+            fi
+
+            if [ "${#ALLOWLIST[@]}" -eq 0 ]; then
+              echo "::error::EMPTY_PR_AUTHOR_ALLOWLIST"
+              exit 1
+            fi
+
+            AUTHOR_LOWER="$(printf '%s' "$EVT_PR_AUTHOR" | tr '[:upper:]' '[:lower:]')"
+            AUTHOR_ALLOWED="false"
+            for entry in "${ALLOWLIST[@]}"; do
+              ENTRY_LOWER="$(printf '%s' "$entry" | tr '[:upper:]' '[:lower:]')"
+              if [ "$AUTHOR_LOWER" = "$ENTRY_LOWER" ]; then
+                AUTHOR_ALLOWED="true"
+                break
+              fi
+            done
+
+            if [ "$AUTHOR_ALLOWED" != "true" ]; then
+              echo "should_dispatch=false" >> "$GITHUB_OUTPUT"
+              echo "Skipping Vault auto-dispatch for unlisted PR author '${EVT_PR_AUTHOR}' (configure vars.ALLOWED_PR_AUTHORS or vars.BOT_USER)."
+              exit 0
+            fi
+
             PR_NUMBER="$EVT_PR_NUMBER"
             BASE_SHA="$EVT_BASE_SHA"
             HEAD_SHA="$EVT_HEAD_SHA"
+            HEAD_REF="${EVT_HEAD_REF:-}"
+            HEAD_OWNER="${EVT_HEAD_OWNER:-}"
             TASK_ID=""
             CHANGE_TYPE="auto"
             RUNNER_PROFILE="hosted_cpu"
@@ -125,13 +197,15 @@ jobs:
             fi
             BASE_SHA="$(printf '%s' "$PR_JSON" | jq -r '.base.sha // ""')"
             HEAD_SHA="$(printf '%s' "$PR_JSON" | jq -r '.head.sha // ""')"
+            HEAD_REF="$(printf '%s' "$PR_JSON" | jq -r '.head.ref // ""')"
+            HEAD_OWNER="$(printf '%s' "$PR_JSON" | jq -r '.head.repo.owner.login // .head.user.login // ""')"
             TASK_ID="$IN_TASK_ID"
             CHANGE_TYPE="${IN_CHANGE_TYPE:-auto}"
             RUNNER_PROFILE="${IN_RUNNER_PROFILE:-hosted_cpu}"
             OWNER_WAIVER_PATH="$IN_OWNER_WAIVER_PATH"
           fi
 
-          # Fail-closed strict validation of all forwarded coordinates (never forward PR prose/branch names).
+          # Fail-closed strict validation of all forwarded coordinates (never forward PR title/body prose).
           if [[ ! "$TARGET_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
             echo "::error::INVALID_TARGET_REPO"
             exit 1
@@ -148,6 +222,17 @@ jobs:
             echo "::error::INVALID_HEAD_SHA"
             exit 1
           fi
+          if [[ ! "$HEAD_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || [ "${#HEAD_REF}" -gt 255 ]; then
+            echo "::error::INVALID_HEAD_REF"
+            exit 1
+          fi
+          case "$HEAD_REF" in
+            /*|-*|*".."*) echo "::error::INVALID_HEAD_REF"; exit 1 ;;
+          esac
+          if [[ ! "$HEAD_OWNER" =~ ^[A-Za-z0-9-]+$ ]] || [ "${#HEAD_OWNER}" -gt 39 ]; then
+            echo "::error::INVALID_HEAD_OWNER"
+            exit 1
+          fi
           if [ -n "$TASK_ID" ] && [[ ! "$TASK_ID" =~ ^[A-Za-z0-9._-]{1,128}$ ]]; then
             echo "::error::INVALID_TASK_ID"
             exit 1
@@ -159,18 +244,22 @@ jobs:
           fi
 
           {
+            echo "should_dispatch=true"
             echo "target_repo=${TARGET_REPO}"
             echo "pr_number=${PR_NUMBER}"
             echo "base_sha=${BASE_SHA}"
             echo "head_sha=${HEAD_SHA}"
+            echo "head_ref=${HEAD_REF}"
+            echo "head_owner=${HEAD_OWNER}"
             echo "task_id=${TASK_ID}"
             echo "change_type=${CHANGE_TYPE}"
             echo "runner_profile=${RUNNER_PROFILE}"
             echo "owner_waiver_path=${OWNER_WAIVER_PATH}"
           } >> "$GITHUB_OUTPUT"
-          echo "Validated PR #${PR_NUMBER} (${BASE_SHA:0:12}..${HEAD_SHA:0:12}) without checking out untrusted PR code"
+          echo "Validated PR #${PR_NUMBER} (${HEAD_OWNER}:${HEAD_REF}, ${BASE_SHA:0:12}..${HEAD_SHA:0:12}) without checking out untrusted PR code"
 
       - name: Ring private Vault oracle-verify.yml doorbell (ORACLE_DISPATCH_TOKEN ONLY)
+        if: steps.resolve.outputs.should_dispatch == 'true'
         env:
           # Narrow Actions:write doorbell PAT scoped solely to the private Vault repo.
           GH_TOKEN: ${{ secrets.ORACLE_DISPATCH_TOKEN }}
@@ -180,6 +269,8 @@ jobs:
           PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
           BASE_SHA: ${{ steps.resolve.outputs.base_sha }}
           HEAD_SHA: ${{ steps.resolve.outputs.head_sha }}
+          HEAD_REF: ${{ steps.resolve.outputs.head_ref }}
+          HEAD_OWNER: ${{ steps.resolve.outputs.head_owner }}
           TASK_ID: ${{ steps.resolve.outputs.task_id }}
           CHANGE_TYPE: ${{ steps.resolve.outputs.change_type }}
           RUNNER_PROFILE: ${{ steps.resolve.outputs.runner_profile }}
@@ -206,9 +297,11 @@ jobs:
             -f "inputs[pr_number]=${PR_NUMBER}" \
             -f "inputs[base_sha]=${BASE_SHA}" \
             -f "inputs[head_sha]=${HEAD_SHA}" \
+            -f "inputs[head_ref]=${HEAD_REF}" \
+            -f "inputs[head_owner]=${HEAD_OWNER}" \
             -f "inputs[task_id]=${TASK_ID}" \
             -f "inputs[change_type]=${CHANGE_TYPE}" \
             -f "inputs[runner_profile]=${RUNNER_PROFILE}" \
             -f "inputs[owner_waiver_path]=${OWNER_WAIVER_PATH}"
 
-          echo "Dispatched ${ORACLE_REPO}/${ORACLE_WORKFLOW_FILE}@${REF} for ${TARGET_REPO}#${PR_NUMBER} (${HEAD_SHA:0:12})"
+          echo "Dispatched ${ORACLE_REPO}/${ORACLE_WORKFLOW_FILE}@${REF} for ${TARGET_REPO}#${PR_NUMBER} (${HEAD_OWNER}:${HEAD_REF}, ${HEAD_SHA:0:12})"

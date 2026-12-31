@@ -9,6 +9,7 @@ import pathlib
 import socket
 import subprocess
 import threading
+import time
 import urllib.parse
 from typing import Any, Callable, Mapping, Sequence
 
@@ -31,6 +32,25 @@ class LLMBudgetCap:
 
 
 LLMProviderFn = Callable[[str, str], Mapping[str, Any]]
+
+
+def resolve_capped_llm_api_key(
+    explicit_key: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve capped Job 1B LLM key preferring ``TEST_APP_LLM_KEY`` with ``UAT_LLM_API_KEY`` fallback."""
+
+    if env is not None:
+        assert_zero_judge_or_vault_keys(env)
+    for cand in (
+        explicit_key,
+        env.get("TEST_APP_LLM_KEY") if env is not None else None,
+        env.get("UAT_LLM_API_KEY") if env is not None else None,
+    ):
+        if isinstance(cand, str) and cand.strip():
+            return cand.strip()
+    return ""
 
 
 def make_http_llm_provider(
@@ -246,6 +266,18 @@ class LocalCappedLLMProxy:
 
         class _LLMProxyHandler(http.server.BaseHTTPRequestHandler):
             def do_POST(self) -> None:  # noqa: N802
+                req_path = urllib.parse.urlsplit(self.path).path.rstrip("/")
+                is_openai = req_path == "/v1/chat/completions"
+                is_legacy = req_path in {"/v1/llm", ""}
+                if not is_openai and not is_legacy:
+                    not_found = json.dumps({"error": "NOT_FOUND", "path": req_path}).encode("utf-8")
+                    self.send_response(404)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(not_found)))
+                    self.end_headers()
+                    self.wfile.write(not_found)
+                    return
+
                 length = int(self.headers.get("Content-Length", "0") or 0)
                 raw = self.rfile.read(length).decode("utf-8", "replace") if length > 0 else "{}"
                 try:
@@ -255,6 +287,11 @@ class LocalCappedLLMProxy:
                     self.end_headers()
                     self.wfile.write(b"invalid JSON")
                     return
+                if not isinstance(req, Mapping):
+                    self.send_response(400)
+                    self.end_headers()
+                    self.wfile.write(b"JSON body must be an object")
+                    return
                 prompt = str(req.get("prompt") or "")
                 if not prompt and isinstance(req.get("messages"), list):
                     prompt = "\n".join(str(m.get("content", "")) for m in req["messages"] if isinstance(m, Mapping))
@@ -263,12 +300,47 @@ class LocalCappedLLMProxy:
                 except LiveUATError as exc:
                     self.send_response(429)
                     self.send_header("Content-Type", "application/json")
+                    if is_openai:
+                        err_payload = json.dumps(
+                            {"error": {"message": exc.message, "type": exc.code, "code": exc.code}}
+                        ).encode("utf-8")
+                    else:
+                        err_payload = json.dumps({"error": exc.code, "message": exc.message}).encode("utf-8")
+                    self.send_header("Content-Length", str(len(err_payload)))
                     self.end_headers()
-                    self.wfile.write(json.dumps({"error": exc.code, "message": exc.message}).encode("utf-8"))
+                    self.wfile.write(err_payload)
                     return
-                body = json.dumps(
-                    {"text": res["response_text"], "tokens": res["tokens"], "cost_usd": res["cost_usd"]}
-                ).encode("utf-8")
+                if is_openai:
+                    prompt_tokens = max(1, (len(prompt) + 3) // 4)
+                    total_tokens = int(res["tokens"])
+                    completion_tokens = max(1, total_tokens - prompt_tokens)
+                    body = json.dumps(
+                        {
+                            "id": f"chatcmpl-oracle-{res['seq']}",
+                            "object": "chat.completion",
+                            "created": int(time.time()),
+                            "model": str(req.get("model") or "capped-uat-model"),
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": res["response_text"],
+                                    },
+                                    "finish_reason": "stop",
+                                }
+                            ],
+                            "usage": {
+                                "prompt_tokens": prompt_tokens,
+                                "completion_tokens": completion_tokens,
+                                "total_tokens": total_tokens,
+                            },
+                        }
+                    ).encode("utf-8")
+                else:
+                    body = json.dumps(
+                        {"text": res["response_text"], "tokens": res["tokens"], "cost_usd": res["cost_usd"]}
+                    ).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -285,8 +357,16 @@ class LocalCappedLLMProxy:
         return self
 
     @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    @property
     def proxy_url(self) -> str:
         return f"http://127.0.0.1:{self.port}/v1/llm"
+
+    @property
+    def chat_completions_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/v1/chat/completions"
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if self._server is not None:
@@ -324,7 +404,10 @@ def run_app_through_capped_llm(
         with LocalCappedLLMProxy(llm_runner) as proxy:
             run_env = dict(scrubbed)
             run_env["ORACLE_LLM_PROXY_URL"] = proxy.proxy_url
+            run_env["ORACLE_LLM_BASE_URL"] = f"{proxy.base_url}/v1"
+            run_env["ORACLE_LLM_CHAT_COMPLETIONS_URL"] = proxy.chat_completions_url
             run_env["TEST_APP_LLM_KEY"] = "proxy-mediated-capped-key"
+            run_env["UAT_LLM_API_KEY"] = "proxy-mediated-capped-key"
             for idx, step in enumerate(app_steps, start=1):
                 argv = [str(a) for a in (step.get("argv") or [])]
                 if not argv:
@@ -376,7 +459,10 @@ def run_app_through_capped_llm(
         with LocalCappedLLMProxy(replay_runner) as replay_proxy:
             rep_env = dict(scrubbed)
             rep_env["ORACLE_LLM_PROXY_URL"] = replay_proxy.proxy_url
+            rep_env["ORACLE_LLM_BASE_URL"] = f"{replay_proxy.base_url}/v1"
+            rep_env["ORACLE_LLM_CHAT_COMPLETIONS_URL"] = replay_proxy.chat_completions_url
             rep_env["TEST_APP_LLM_KEY"] = "proxy-mediated-capped-key"
+            rep_env["UAT_LLM_API_KEY"] = "proxy-mediated-capped-key"
             replay_report = replay_subprocess_steps_clean(
                 mode="live_llm_call",
                 src_cwd=src_cwd,

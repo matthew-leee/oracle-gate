@@ -33,7 +33,13 @@ from .interactive import (
     build_split_container_specs,
     run_interactive_qllm_uat,
 )
-from .llm_proxy import CappedLLMRunner, LLMBudgetCap, make_http_llm_provider, run_app_through_capped_llm
+from .llm_proxy import (
+    CappedLLMRunner,
+    LLMBudgetCap,
+    make_http_llm_provider,
+    resolve_capped_llm_api_key,
+    run_app_through_capped_llm,
+)
 from .net_proxy import EgressPolicy, ScopedEgressBroker, run_app_through_egress_broker
 
 
@@ -107,21 +113,30 @@ def build_job1b_manifest(
                         }
                     )
     else:
-        if effective_mandatory and not ac_evidences:
-            violations.append(
-                {
-                    "code": "JOB1B_NO_LIVE_EVIDENCE",
-                    "message": (
-                        f"change_type={change_type!r} (authenticated={pr_metadata_authenticated}) "
-                        "mandates >=1 Job 1B live UAT mode"
-                    ),
-                }
+        waiver_invalid_recorded = False
+        if owner_waiver is not None:
+            ok_w, msg_w = verify_owner_waiver(
+                owner_waiver,
+                task_id=task_id,
+                head_sha=head_sha,
+                tree_hash=tree_hash,
+                owner_public_key=owner_public_key,
+                required_modes=(),
+                now_utc=now_utc,
             )
+            if ok_w:
+                waiver_verified = True
+            else:
+                waiver_verified = False
+                waiver_invalid_recorded = True
+                violations.append({"code": "JOB1B_OWNER_WAIVER_INVALID", "message": msg_w})
+
         executed_modes = {str(e.get("mode") or "") for e in ac_evidences}
         missing_modes = [m for m in required_modes if m not in executed_modes]
+        all_missing_waived = False
         if missing_modes:
             ok_partial = False
-            if owner_waiver is not None:
+            if owner_waiver is not None and not waiver_invalid_recorded:
                 ok_partial, _ = verify_owner_waiver(
                     owner_waiver,
                     task_id=task_id,
@@ -131,12 +146,25 @@ def build_job1b_manifest(
                     required_modes=missing_modes,
                     now_utc=now_utc,
                 )
-                waiver_verified = waiver_verified or ok_partial
+                waiver_verified = waiver_verified and ok_partial
+            all_missing_waived = ok_partial
             if not ok_partial:
                 violations.append(
                     {
                         "code": "MISSING_REQUIRED_JOB1B_MODE",
                         "message": f"required Job 1B mode(s) did not execute: {missing_modes}",
+                    }
+                )
+        if effective_mandatory and not ac_evidences:
+            fully_waived_empty = bool(required_modes) and all_missing_waived and waiver_verified
+            if not fully_waived_empty:
+                violations.append(
+                    {
+                        "code": "JOB1B_NO_LIVE_EVIDENCE",
+                        "message": (
+                            f"change_type={change_type!r} (authenticated={pr_metadata_authenticated}) "
+                            "mandates >=1 Job 1B live UAT mode"
+                        ),
                     }
                 )
 
@@ -398,7 +426,7 @@ def _execute_interactive_mode(
             api_key=(
                 str(mode_cfg["qllm_api_key"])
                 if mode_cfg.get("qllm_api_key")
-                else audit_env.get("TEST_APP_LLM_KEY")
+                else (resolve_capped_llm_api_key(env=audit_env) or None)
             ),
             model=mode_cfg.get("qllm_model"),
             timeout_seconds=float(mode_cfg.get("qllm_timeout_seconds", 15.0)),
@@ -526,12 +554,61 @@ def execute_live_uat_spec(
     if not isinstance(raw_modes, list):
         raise LiveUATError("INVALID_MODES", "spec.modes must be a list")
 
-    ac_evidences: list[dict[str, Any]] = []
     for mode_cfg in raw_modes:
         if not isinstance(mode_cfg, Mapping):
             raise LiveUATError("INVALID_MODE_CONFIG", "each entry in spec.modes must be a mapping")
         UntrustedManifestGuard.assert_no_trusted_fields(mode_cfg, scope="mode config")
 
+    skip_requested = bool(untrusted_spec.get("skip_requested", False))
+    declared_mode_names = [
+        str(m.get("mode"))
+        for m in raw_modes
+        if isinstance(m, Mapping) and str(m.get("mode") or "").strip()
+    ]
+    required_modes = list(
+        dict.fromkeys(
+            list(auth_pr["required_modes"])
+            + [str(m) for m in (untrusted_spec.get("required_modes") or []) if str(m).strip()]
+            + ([] if skip_requested else declared_mode_names)
+        )
+    )
+
+    raw_waiver = untrusted_spec.get("owner_waiver")
+    waived_modes_set: set[str] = set()
+    if raw_waiver is not None:
+        waiver_ok, _ = verify_owner_waiver(
+            raw_waiver if isinstance(raw_waiver, Mapping) else None,
+            task_id=task_id,
+            head_sha=head_sha,
+            tree_hash=tree_hash,
+            owner_public_key=trusted.pinned_owner_public_key,
+            required_modes=(),
+            now_utc=None,
+        )
+        if not waiver_ok:
+            return build_job1b_manifest(
+                task_id=task_id,
+                change_type=change_type,
+                head_sha=head_sha,
+                tree_hash=tree_hash,
+                ac_evidences=[],
+                env=scrubbed_env,
+                skip_requested=skip_requested,
+                pr_metadata_authenticated=bool(auth_pr.get("metadata_authenticated", False)),
+                required_modes=required_modes,
+                owner_waiver=raw_waiver if isinstance(raw_waiver, Mapping) else {"raw": raw_waiver},
+                owner_public_key=trusted.pinned_owner_public_key,
+                now_utc=None,
+                host_evidence_key=trusted.host_evidence_key,
+                out_path=out_path,
+            )
+        assert isinstance(raw_waiver, Mapping)
+        waived_modes_set = {
+            str(m) for m in (raw_waiver.get("waived_modes") or []) if str(m).strip()
+        }
+
+    ac_evidences: list[dict[str, Any]] = []
+    for mode_cfg in raw_modes:
         mode = mode_cfg.get("mode")
         mode_declared_rung = str(mode_cfg.get("declared_rung") or auth_declared_rung)
         if mode_declared_rung not in RUNG_RANK:
@@ -541,6 +618,15 @@ def execute_live_uat_spec(
                 "PR_METADATA_MISMATCH",
                 f"mode declared_rung {mode_declared_rung!r} weakens authenticated PR metadata {auth_declared_rung!r}",
             )
+
+        if isinstance(mode, str) and mode in waived_modes_set:
+            is_interactive_scripted_downgrade = (
+                mode == "interactive_qllm_video"
+                and bool(mode_cfg.get("scripted_intents"))
+                and not skip_requested
+            )
+            if not is_interactive_scripted_downgrade:
+                continue
 
         if mode == "scripted_live_cli":
             ac_evidences.append(
@@ -562,14 +648,29 @@ def execute_live_uat_spec(
                     "the local egress broker proxy (bare manifest requests cannot stand in for app traffic)",
                 )
             policy_cfg = mode_cfg.get("policy") or {}
+            inject_hdr_raw = policy_cfg.get("inject_auth_header") or policy_cfg.get("sandbox_key_header")
+            inject_hdr = str(inject_hdr_raw).strip() if inject_hdr_raw else None
             policy = EgressPolicy(
                 allowed_hosts=tuple(policy_cfg.get("allowed_hosts") or ()),
                 allowed_verbs=tuple(policy_cfg.get("allowed_verbs") or ("GET", "POST")),
                 allowed_ports=tuple(int(p) for p in (policy_cfg.get("allowed_ports") or (80, 443))),
                 max_requests=int(policy_cfg.get("max_requests") or 20),
+                max_response_bytes=int(policy_cfg.get("max_response_bytes") or 262_144),
+                timeout_seconds=float(policy_cfg.get("timeout_seconds") or 10.0),
                 allow_loopback_for_sandbox=bool(policy_cfg.get("allow_loopback_for_sandbox", False)),
+                inject_auth_header=inject_hdr,
+                inject_auth_scheme=str(policy_cfg.get("inject_auth_scheme", "Bearer")),
+                inject_auth_hosts=tuple(policy_cfg.get("inject_auth_hosts") or ()),
             )
-            broker = ScopedEgressBroker(policy, env=scrubbed_env, model_classifier=model_classifier)
+            assert_zero_judge_or_vault_keys(audit_env)
+            sandbox_api_key = audit_env.get("LIVE_TEST_SANDBOX_KEY") if inject_hdr else None
+            broker = ScopedEgressBroker(
+                policy,
+                env=scrubbed_env,
+                model_classifier=model_classifier,
+                sandbox_api_key=sandbox_api_key,
+                forbidden_key_hashes=tuple(mode_cfg.get("forbidden_key_hashes") or ()),
+            )
             ac_evidences.append(
                 run_app_through_egress_broker(
                     app_steps=app_steps,
@@ -591,7 +692,10 @@ def execute_live_uat_spec(
                     "live_llm_call MUST exercise the actual SUT app via app_steps routed through "
                     "the local capped LLM proxy (bare manifest prompts cannot stand in for app traffic)",
                 )
-            test_key = str(mode_cfg.get("test_app_llm_key") or audit_env.get("TEST_APP_LLM_KEY") or "")
+            test_key = resolve_capped_llm_api_key(
+                str(mode_cfg.get("test_app_llm_key") or ""),
+                env=audit_env,
+            )
             budget_cfg = mode_cfg.get("budget") or {}
             budget = LLMBudgetCap(
                 max_calls=int(budget_cfg.get("max_calls", 10)),
@@ -675,19 +779,6 @@ def execute_live_uat_spec(
                 "physical_hardware_bench, scripted_live_cli",
             )
 
-    required_modes = list(
-        dict.fromkeys(
-            list(auth_pr["required_modes"])
-            + [str(m) for m in (untrusted_spec.get("required_modes") or []) if str(m).strip()]
-        )
-    )
-    if not required_modes and not bool(untrusted_spec.get("skip_requested", False)):
-        required_modes = [
-            str(m.get("mode"))
-            for m in raw_modes
-            if isinstance(m, Mapping) and str(m.get("mode") or "").strip()
-        ]
-
     return build_job1b_manifest(
         task_id=task_id,
         change_type=change_type,
@@ -695,10 +786,10 @@ def execute_live_uat_spec(
         tree_hash=tree_hash,
         ac_evidences=ac_evidences,
         env=scrubbed_env,
-        skip_requested=bool(untrusted_spec.get("skip_requested", False)),
+        skip_requested=skip_requested,
         pr_metadata_authenticated=bool(auth_pr.get("metadata_authenticated", False)),
         required_modes=required_modes,
-        owner_waiver=untrusted_spec.get("owner_waiver"),
+        owner_waiver=raw_waiver,
         owner_public_key=trusted.pinned_owner_public_key,
         now_utc=None,
         host_evidence_key=trusted.host_evidence_key,
