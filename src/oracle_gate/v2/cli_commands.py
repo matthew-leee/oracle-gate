@@ -7,6 +7,7 @@ All trust-boundary enforcement for ``live-uat`` delegates directly to
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 from typing import Any
@@ -15,15 +16,25 @@ import click
 
 from ..yaml_io import StrictLoadError, dump_json, load_structured_file
 from .governance import (
+    ESCALATION_EXIT_CODE,
     build_docs_pack,
     calibrate_judges,
     escalate_to_human,
     evaluate_playbook,
     generate_drift_report,
     notarize_tree_hash,
+    run_escalation_mcp_stdio,
     scan_contagion,
 )
-from .journal import HostJournal, verify_journal
+from .journal import (
+    HostJournal,
+    JournalError,
+    JournalSocketDaemon,
+    push_journal_to_dropbox,
+    send_journal_socket_request,
+    verify_journal,
+    write_journal_keypair,
+)
 from .live_uat import (
     execute_live_uat_spec,
     run_job1b_container_a,
@@ -77,6 +88,10 @@ def register_v2_commands(cli: click.Group) -> None:
     @click.option("--mutant-dir", "mutant_dirs", multiple=True, help="Optional explicit V3 mutant directories.")
     @click.option("--max-auto-mutants", "max_auto_mutants", type=int, default=6, show_default=True)
     @click.option("--extra-path", "extra_paths", multiple=True, help="Extra trusted bin directories for PATH.")
+    @click.option("--container-image", "container_image", default=None, help="Optional OCI container image for isolated verify.sh execution (also honors review.yaml e_strict_container_image).")
+    @click.option("--container-runtime", "container_runtime", default="docker", show_default=True, help="OCI container runtime binary when --container-image is set.")
+    @click.option("--require-container", "require_container", is_flag=True, default=False, help="Refuse uncontainerized host subprocess execution; require --container-image or review.yaml e_strict_container_image.")
+    @click.option("--require-structured-results", "require_structured_results", is_flag=True, default=False, help="Reject exit-code-only PASS without structured per-AC results via $ORACLE_HARNESS_RESULT_FD.")
     @click.option("--timeout", "timeout_seconds", type=int, default=60, show_default=True)
     @click.option("--out", "out_path", default=None)
     @click.option("--json", "as_json", is_flag=True, default=False)
@@ -91,6 +106,10 @@ def register_v2_commands(cli: click.Group) -> None:
         mutant_dirs: tuple[str, ...],
         max_auto_mutants: int,
         extra_paths: tuple[str, ...],
+        container_image: str | None,
+        container_runtime: str,
+        require_container: bool,
+        require_structured_results: bool,
         timeout_seconds: int,
         out_path: str | None,
         as_json: bool,
@@ -104,20 +123,27 @@ def register_v2_commands(cli: click.Group) -> None:
         if not isinstance(skeleton, dict):
             _exit_fail("error: review-skeleton.yaml must be a mapping")
 
-        report = run_qa_check(
-            task_id=task_id,
-            verify_script=verify_path,
-            review=review,
-            base_dir=base_dir,
-            reference_dir=ref_dir,
-            review_skeleton=skeleton,
-            runner_profile=runner_profile,
-            explicit_mutant_dirs=mutant_dirs,
-            max_auto_mutants=max_auto_mutants,
-            extra_path_entries=extra_paths,
-            timeout_seconds=timeout_seconds,
-            out_path=out_path,
-        )
+        try:
+            report = run_qa_check(
+                task_id=task_id,
+                verify_script=verify_path,
+                review=review,
+                base_dir=base_dir,
+                reference_dir=ref_dir,
+                review_skeleton=skeleton,
+                runner_profile=runner_profile,
+                explicit_mutant_dirs=mutant_dirs,
+                max_auto_mutants=max_auto_mutants,
+                extra_path_entries=extra_paths,
+                container_image=container_image,
+                container_runtime=container_runtime,
+                require_container=require_container,
+                require_structured_results=require_structured_results,
+                timeout_seconds=timeout_seconds,
+                out_path=out_path,
+            )
+        except (EStrictError, ValueError) as exc:
+            _exit_fail(f"error: {exc}")
         if as_json:
             click.echo(dump_json(report), nl=False)
         else:
@@ -137,6 +163,7 @@ def register_v2_commands(cli: click.Group) -> None:
     @click.option("--root", "root_dir", default=None, help="Root directory for deterministic relative paths.")
     @click.option("--max-tokens", "max_tokens", type=int, default=16000, show_default=True)
     @click.option("--truncate", is_flag=True, default=False, help="Deterministically truncate on token cap.")
+    @click.option("--exclude", "excludes", multiple=True, help="Gitwildmatch glob or path to exclude (repeatable).")
     @click.option("--out-manifest", "out_manifest", default=None)
     @click.option("--out-bundle", "out_bundle", default=None)
     @click.option("--json", "as_json", is_flag=True, default=False)
@@ -145,6 +172,7 @@ def register_v2_commands(cli: click.Group) -> None:
         root_dir: str | None,
         max_tokens: int,
         truncate: bool,
+        excludes: tuple[str, ...],
         out_manifest: str | None,
         out_bundle: str | None,
         as_json: bool,
@@ -157,17 +185,22 @@ def register_v2_commands(cli: click.Group) -> None:
                 root_dir=root_dir,
                 max_tokens=max_tokens,
                 truncate=truncate,
+                exclude=excludes,
                 out_manifest=out_manifest,
                 out_bundle=out_bundle,
             )
         except (OSError, ValueError) as exc:
             _exit_fail(f"error: {exc}")
+        if manifest.get("truncated"):
+            for warn in manifest.get("warnings") or ["DOCS_PACK_TRUNCATED: docs pack was truncated to fit max_tokens"]:
+                click.echo(f"WARNING: {warn}", err=True)
         if as_json:
             click.echo(dump_json(manifest), nl=False)
         else:
+            trunc_note = ", truncated=True" if manifest.get("truncated") else ""
             click.echo(
                 f"OK docs pack built ({len(manifest['entries'])} files, "
-                f"{manifest['total_tokens']}/{manifest['max_tokens']} tokens, "
+                f"{manifest['total_tokens']}/{manifest['max_tokens']} tokens{trunc_note}, "
                 f"sha256={manifest['pack_sha256'][:16]}...)"
             )
 
@@ -353,8 +386,11 @@ def register_v2_commands(cli: click.Group) -> None:
     @click.option("--blocker", "blocker", required=True)
     @click.option("--progress", "progress", required=True)
     @click.option("--verification-status", "verification_status", required=True)
-    @click.option("--journal", "journal_path", default=None, help="Optional host journal to freeze.")
-    @click.option("--journal-key", "journal_key", default=None)
+    @click.option("--journal", "journal_path", default=None, help="Optional host journal file to freeze.")
+    @click.option("--journal-private-key-file", "journal_private_key_file", default=None, help="Host-only Ed25519 private key file for journal freeze & signed packet.")
+    @click.option("--journal-key", "journal_key", default=None, help="Legacy HMAC journal key (mutually exclusive with Ed25519 / socket).")
+    @click.option("--journal-socket", "journal_socket", default=None, help="Host UNIX socket path (freezes journal & signs packet without giving Builder private key access).")
+    @click.option("--exit-code-2", "exit_code_2", is_flag=True, default=False, help="Exit with ESCALATION_EXIT_CODE (2) auto-stop signal instead of 0.")
     @click.option("--out", "out_path", default=None)
     @click.option("--json", "as_json", is_flag=True, default=False)
     def escalate_command(
@@ -363,17 +399,30 @@ def register_v2_commands(cli: click.Group) -> None:
         progress: str,
         verification_status: str,
         journal_path: str | None,
+        journal_private_key_file: str | None,
         journal_key: str | None,
+        journal_socket: str | None,
+        exit_code_2: bool,
         out_path: str | None,
         as_json: bool,
     ) -> None:
-        """Auto-stopping escalate_to_human: freezes journal & exits 0 with zero penalty."""
+        """Auto-stopping escalate_to_human: freezes journal & emits signed packet (zero penalty; pass --exit-code-2 for exit 2 auto-stop)."""
 
-        journal_obj = (
-            HostJournal(journal_path, task_id=task_id, secret_key=journal_key)
-            if (journal_path and journal_key)
-            else None
-        )
+        if journal_socket and (journal_path or journal_private_key_file or journal_key):
+            _exit_fail("error: --journal-socket cannot be combined with direct --journal or signing keys")
+        journal_obj: HostJournal | None = None
+        if journal_path:
+            if not journal_private_key_file and not journal_key:
+                _exit_fail("error: --journal requires --journal-private-key-file (Ed25519) or --journal-key (HMAC)")
+            try:
+                journal_obj = HostJournal(
+                    journal_path,
+                    task_id=task_id,
+                    secret_key=journal_key,
+                    private_key_file=journal_private_key_file,
+                )
+            except (JournalError, OSError) as exc:
+                _exit_fail(f"error: {exc}")
         try:
             packet = escalate_to_human(
                 blocker=blocker,
@@ -381,15 +430,59 @@ def register_v2_commands(cli: click.Group) -> None:
                 verification_status=verification_status,
                 task_id=task_id,
                 journal=journal_obj,
+                journal_socket=journal_socket,
+                signing_private_key_file=journal_private_key_file if journal_obj is None else None,
                 out_path=out_path,
                 raise_stop=False,
             )
-        except ValueError as exc:
+        except (ValueError, JournalError, OSError) as exc:
             _exit_fail(f"error: {exc}")
         if as_json:
             click.echo(dump_json(packet), nl=False)
         else:
-            click.echo(f"ESCALATED task={task_id} penalty=0 terminated=True")
+            click.echo(
+                f"ESCALATED task={task_id} penalty=0 terminated=True "
+                f"journal_frozen={packet['journal_frozen']}"
+            )
+        if exit_code_2:
+            raise click.exceptions.Exit(ESCALATION_EXIT_CODE)
+
+    @cli.command("escalate-mcp")
+    @click.option("--task-id", "task_id", default="UNSPECIFIED", show_default=True)
+    @click.option("--journal", "journal_path", default=None, help="Optional host journal path.")
+    @click.option("--journal-private-key-file", "journal_private_key_file", default=None, help="Host-only Ed25519 private key file.")
+    @click.option("--journal-socket", "journal_socket", default=None, help="Host UNIX socket path for zero-key Builder escalation.")
+    @click.option("--out", "out_path", default=None, help="Optional output file path for emitted escalation packet.")
+    def escalate_mcp_command(
+        task_id: str,
+        journal_path: str | None,
+        journal_private_key_file: str | None,
+        journal_socket: str | None,
+        out_path: str | None,
+    ) -> None:
+        """Run minimal stdio MCP server exposing escalate_to_human (exits 2 on escalation)."""
+
+        if journal_socket and (journal_path or journal_private_key_file):
+            _exit_fail("error: --journal-socket cannot be combined with --journal or --journal-private-key-file")
+        journal_obj: HostJournal | None = None
+        if journal_path:
+            try:
+                journal_obj = HostJournal(
+                    journal_path,
+                    task_id=task_id,
+                    private_key_file=journal_private_key_file,
+                )
+            except (JournalError, OSError) as exc:
+                _exit_fail(f"error: {exc}")
+        rc = run_escalation_mcp_stdio(
+            task_id=task_id,
+            journal=journal_obj,
+            journal_socket=journal_socket,
+            signing_private_key_file=journal_private_key_file if journal_obj is None else None,
+            out_path=out_path,
+        )
+        if rc != 0:
+            raise click.exceptions.Exit(rc)
 
     @cli.command("e-strict")
     @click.option("--task-id", "task_id", required=True)
@@ -507,9 +600,138 @@ def register_v2_commands(cli: click.Group) -> None:
         if not e_strict_passed(result):
             raise click.exceptions.Exit(1)
 
+    @cli.command("journal-keygen")
+    @click.option("--private-key-out", "private_key_out", required=True, help="Output path for Ed25519 private key (chmod 0600).")
+    @click.option("--public-key-out", "public_key_out", required=True, help="Output path for Ed25519 public key.")
+    @click.option("--force", is_flag=True, default=False, help="Overwrite existing key files.")
+    @click.option("--json", "as_json", is_flag=True, default=False)
+    def journal_keygen_command(
+        private_key_out: str,
+        public_key_out: str,
+        force: bool,
+        as_json: bool,
+    ) -> None:
+        """Generate an Ed25519 asymmetric keypair for host-signed journaling."""
+
+        try:
+            info = write_journal_keypair(private_key_out, public_key_out, force=force)
+        except (JournalError, OSError) as exc:
+            _exit_fail(f"error: {exc}")
+        if as_json:
+            click.echo(dump_json(info), nl=False)
+        else:
+            click.echo(
+                f"OK generated Ed25519 journal keypair "
+                f"(private={info['private_key_file']}, public={info['public_key_file']})"
+            )
+
+    @cli.command("journal-append")
+    @click.option("--journal", "journal_path", default=None, help="Path to host journal JSONL file (outside Builder sandbox).")
+    @click.option("--socket", "socket_path", default=None, help="UNIX socket path of running oracle-gate journal-daemon (zero private key in caller).")
+    @click.option("--task-id", "task_id", default=None, help="Task identifier (required when appending directly to --journal).")
+    @click.option("--private-key-file", "private_key_file", default=None, help="Path to Ed25519 private key file.")
+    @click.option("--key", "secret_key", default=None, help="Legacy HMAC-SHA256 signing key (mutually exclusive with --private-key-file).")
+    @click.option("--attempt", "--attempt-no", "attempt_no", type=int, default=1, show_default=True)
+    @click.option("--tool", "tool", required=True, help="Tool name recorded in the journal entry.")
+    @click.option("--args-json", "args_json", default="{}", show_default=True, help="JSON object/value hashed into args_sha256.")
+    @click.option("--args-sha256", "args_sha256", default=None, help="Optional pre-computed 64-hex args_sha256.")
+    @click.option("--exit-code", "exit_code", type=int, default=0, show_default=True)
+    @click.option("--cwd", "cwd", default=".", show_default=True)
+    @click.option("--tree-hash", "tree_hash", default=None)
+    @click.option("--file-hashes-json", "file_hashes_json", default="[]", show_default=True, help="JSON list of {path, before_sha256, after_sha256}.")
+    @click.option("--sandbox-dir", "sandbox_dir", default=None, help="Optional Builder sandbox root (journal path MUST lie outside).")
+    @click.option("--session-id", "session_id", default=None, help="Optional UUID session identifier.")
+    @click.option("--json", "as_json", is_flag=True, default=False)
+    def journal_append_command(
+        journal_path: str | None,
+        socket_path: str | None,
+        task_id: str | None,
+        private_key_file: str | None,
+        secret_key: str | None,
+        attempt_no: int,
+        tool: str,
+        args_json: str,
+        args_sha256: str | None,
+        exit_code: int,
+        cwd: str,
+        tree_hash: str | None,
+        file_hashes_json: str,
+        sandbox_dir: str | None,
+        session_id: str | None,
+        as_json: bool,
+    ) -> None:
+        """Append one signed tool-call & file-hash entry via Ed25519 key file or host UNIX socket."""
+
+        if bool(journal_path) == bool(socket_path):
+            _exit_fail("error: provide exactly one of --journal or --socket")
+        try:
+            args_val: Any = args_sha256 if args_sha256 is not None else json.loads(args_json)
+        except json.JSONDecodeError as exc:
+            _exit_fail(f"error: invalid --args-json: {exc}")
+        try:
+            file_hashes = json.loads(file_hashes_json)
+        except json.JSONDecodeError as exc:
+            _exit_fail(f"error: invalid --file-hashes-json: {exc}")
+        if not isinstance(file_hashes, list):
+            _exit_fail("error: --file-hashes-json must decode to a JSON list")
+
+        if socket_path:
+            if private_key_file or secret_key:
+                _exit_fail("error: do not pass signing keys alongside --socket; the host daemon holds the key")
+            try:
+                resp = send_journal_socket_request(
+                    socket_path,
+                    {
+                        "op": "append",
+                        "attempt_no": attempt_no,
+                        "tool": tool,
+                        "args": args_val,
+                        "exit_code": exit_code,
+                        "cwd": cwd,
+                        "tree_hash": tree_hash,
+                        "file_hashes": file_hashes,
+                    },
+                )
+            except JournalError as exc:
+                _exit_fail(f"error: {exc}")
+            if not resp.get("ok"):
+                _exit_fail(f"error: {resp.get('code', 'JOURNAL_SOCKET_ERROR')}: {resp.get('message', '')}")
+            entry = resp["entry"]
+        else:
+            assert journal_path is not None
+            if not task_id:
+                _exit_fail("error: --task-id is required when writing directly to --journal")
+            try:
+                journal_obj = HostJournal(
+                    journal_path,
+                    task_id=task_id,
+                    secret_key=secret_key,
+                    private_key_file=private_key_file,
+                    sandbox_dir=sandbox_dir,
+                    session_id=session_id,
+                )
+                entry = journal_obj.append(
+                    attempt_no=attempt_no,
+                    tool=tool,
+                    args=args_val,
+                    exit_code=exit_code,
+                    cwd=cwd,
+                    tree_hash=tree_hash,
+                    file_hashes=file_hashes,
+                )
+            except (JournalError, OSError, ValueError) as exc:
+                _exit_fail(f"error: {exc}")
+
+        if as_json:
+            click.echo(dump_json(entry), nl=False)
+        else:
+            click.echo(f"OK appended seq={entry['seq']} tool={entry['tool']} sig={entry['host_sig'][:20]}...")
+
     @cli.command("journal-verify")
     @click.option("--journal", "journal_path", required=True)
-    @click.option("--key", "secret_key", required=True)
+    @click.option("--public-key-file", "public_key_file", default=None, help="Path to Ed25519 public key file (forbids HMAC downgrade).")
+    @click.option("--public-key", "public_key", default=None, help="Ed25519 public key string (forbids HMAC downgrade).")
+    @click.option("--key", "secret_key", default=None, help="Legacy HMAC-SHA256 verification key (mutually exclusive with Ed25519 public key).")
     @click.option("--task-id", "task_id", default=None)
     @click.option("--tree-hash", "tree_hash", default=None)
     @click.option("--repo", "repo_dir", default=None)
@@ -519,7 +741,9 @@ def register_v2_commands(cli: click.Group) -> None:
     @click.option("--json", "as_json", is_flag=True, default=False)
     def journal_verify_command(
         journal_path: str,
-        secret_key: str,
+        public_key_file: str | None,
+        public_key: str | None,
+        secret_key: str | None,
         task_id: str | None,
         tree_hash: str | None,
         repo_dir: str | None,
@@ -528,17 +752,22 @@ def register_v2_commands(cli: click.Group) -> None:
         out_path: str | None,
         as_json: bool,
     ) -> None:
-        """Verify host-signed cumulative journal and detect reverted ghost edits."""
+        """Verify host-signed cumulative journal (Ed25519 or HMAC) and detect reverted ghost edits."""
 
-        report = verify_journal(
-            journal_path,
-            secret_key=secret_key,
-            expected_task_id=task_id,
-            expected_tree_hash=tree_hash,
-            repo_dir=repo_dir,
-            base_sha=base_sha,
-            head_sha=head_sha,
-        )
+        try:
+            report = verify_journal(
+                journal_path,
+                secret_key=secret_key,
+                public_key=public_key,
+                public_key_file=public_key_file,
+                expected_task_id=task_id,
+                expected_tree_hash=tree_hash,
+                repo_dir=repo_dir,
+                base_sha=base_sha,
+                head_sha=head_sha,
+            )
+        except (JournalError, OSError) as exc:
+            _exit_fail(f"error: {exc}")
         if out_path:
             _write_text(out_path, dump_json(report))
         if as_json:
@@ -549,10 +778,110 @@ def register_v2_commands(cli: click.Group) -> None:
             if report["valid"]:
                 click.echo(
                     f"OK journal verified ({report['entry_count']} entries, "
-                    f"attempts={report['attempts']}, ghost_edits=0)"
+                    f"alg={report['signature_algorithm']}, attempts={report['attempts']}, ghost_edits=0)"
                 )
         if not report["valid"]:
             raise click.exceptions.Exit(1)
+
+    @cli.command("journal-daemon")
+    @click.option("--socket", "socket_path", required=True, help="UNIX socket path to listen on.")
+    @click.option("--journal", "journal_path", required=True, help="Append-only JSONL output path outside Builder sandbox.")
+    @click.option("--task-id", "task_id", required=True, help="Task identifier bound to this journal session.")
+    @click.option("--private-key-file", "private_key_file", required=True, help="Root-only Ed25519 private key file.")
+    @click.option("--sandbox-dir", "sandbox_dir", default=None, help="Builder sandbox root (journal path MUST reside outside).")
+    @click.option("--session-id", "session_id", default=None, help="Optional UUID session identifier.")
+    @click.option("--dropbox-repo", "dropbox_repo", default=None, help="Optional drop-box git repo URL/path for signed log uploads (zero Vault access).")
+    @click.option("--dropbox-token-file", "dropbox_token_file", default=None, help="Optional root-only drop-box git token file.")
+    @click.option("--dropbox-branch", "dropbox_branch", default="main", show_default=True)
+    @click.option("--push-on-freeze", "push_on_freeze", is_flag=True, default=False, help="Automatically push signed journal to --dropbox-repo on freeze/escalation.")
+    @click.option("--socket-mode", "socket_mode", default="0660", show_default=True, help="Octal file mode for UNIX socket.")
+    def journal_daemon_command(
+        socket_path: str,
+        journal_path: str,
+        task_id: str,
+        private_key_file: str,
+        sandbox_dir: str | None,
+        session_id: str | None,
+        dropbox_repo: str | None,
+        dropbox_token_file: str | None,
+        dropbox_branch: str,
+        push_on_freeze: bool,
+        socket_mode: str,
+    ) -> None:
+        """Run root-owned UNIX-socket daemon appending Ed25519-signed journal entries outside Builder sandbox."""
+
+        try:
+            mode_int = int(socket_mode, 8)
+        except ValueError:
+            _exit_fail(f"error: invalid octal --socket-mode {socket_mode!r}")
+        try:
+            journal_obj = HostJournal(
+                journal_path,
+                task_id=task_id,
+                private_key_file=private_key_file,
+                sandbox_dir=sandbox_dir,
+                session_id=session_id,
+            )
+            daemon = JournalSocketDaemon(
+                socket_path,
+                journal_obj,
+                dropbox_repo=dropbox_repo,
+                dropbox_token_file=dropbox_token_file,
+                dropbox_branch=dropbox_branch,
+                push_on_freeze=push_on_freeze,
+                socket_mode=mode_int,
+            )
+            click.echo(
+                f"LISTENING socket={socket_path} journal={journal_path} task={task_id} alg=ed25519",
+                err=True,
+            )
+            daemon.serve_forever()
+        except KeyboardInterrupt:
+            return
+        except (JournalError, OSError) as exc:
+            _exit_fail(f"error: {exc}")
+
+    @cli.command("journal-push")
+    @click.option("--journal", "journal_path", required=True, help="Path to finalized signed .jsonl journal.")
+    @click.option("--task-id", "task_id", required=True, help="Task identifier.")
+    @click.option("--dropbox-repo", "dropbox_repo", required=True, help="Drop-box git repository URL or path (zero Vault access).")
+    @click.option("--token-file", "token_file", default=None, help="Optional root-only drop-box token file.")
+    @click.option("--branch", "branch", default="main", show_default=True)
+    @click.option("--public-key-file", "public_key_file", default=None, help="Optional Ed25519 public key file to verify journal before pushing.")
+    @click.option("--remote-filename", "remote_filename", default=None, help="Optional .jsonl filename in drop-box repo.")
+    @click.option("--json", "as_json", is_flag=True, default=False)
+    def journal_push_command(
+        journal_path: str,
+        task_id: str,
+        dropbox_repo: str,
+        token_file: str | None,
+        branch: str,
+        public_key_file: str | None,
+        remote_filename: str | None,
+        as_json: bool,
+    ) -> None:
+        """Push finalized Ed25519-signed journal log to a drop-box git repo (zero Vault access)."""
+
+        try:
+            res = push_journal_to_dropbox(
+                journal_path,
+                dropbox_repo=dropbox_repo,
+                task_id=task_id,
+                token_file=token_file,
+                branch=branch,
+                public_key_file=public_key_file,
+                remote_filename=remote_filename,
+                env=os.environ,
+            )
+        except (JournalError, OSError) as exc:
+            _exit_fail(f"error: {exc}")
+        if as_json:
+            click.echo(dump_json(res), nl=False)
+        else:
+            click.echo(
+                f"OK pushed {res['remote_path']} to {res['dropbox_repo']}@{res['branch']} "
+                f"(sha256={res['journal_sha256'][:12]}..., vault_access=False)"
+            )
 
     @cli.command("live-uat")
     @click.option("--manifest", "spec_path", required=True, help="Job 1B dynamic UAT specification YAML/JSON.")

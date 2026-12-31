@@ -7,10 +7,10 @@ import copy
 import pathlib
 import re
 import shutil
-import tempfile
 from typing import Any, Mapping, Sequence
 
 from ..substrate.e_strict import run_e_strict
+from ..substrate.env_policy import portable_mkdtemp
 from ..substrate.sandbox import stage_pristine_tree
 from .common import _changed_source_files, _issue
 
@@ -28,6 +28,7 @@ _RUNNER_ERROR_FAILURE_CLASSES: frozenset[str] = frozenset(
         "SILENT_RUNG_PROMOTION",
         "RUNG_DOWNGRADE",
         "UNTRUSTED_STDOUT_PASS_CHANNEL",
+        "UNSTRUCTURED_PASS_REJECTED",
         "VERIFY_SCRIPT_TAMPERED",
     }
 )
@@ -424,6 +425,10 @@ def run_v3_mutant_harness(
     expected_conftest_hashes: Mapping[str, str] | None = None,
     changed_lines_map: Mapping[str, set[int]] | None = None,
     extra_path_entries: Sequence[str] = (),
+    container_image: str | None = None,
+    container_runtime: str = "docker",
+    require_container: bool = False,
+    require_structured_results: bool = False,
     timeout_seconds: int = 60,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """V3: Apply targeted language-agnostic mutants; surviving or runner-errored mutants route as INSUFFICIENT_EVIDENCE."""
@@ -442,6 +447,10 @@ def run_v3_mutant_harness(
             expected_conftest_hashes=expected_conftest_hashes,
             extra_path_entries=extra_path_entries,
             expected_ac_ids=expected_ac_ids,
+            container_image=container_image,
+            container_runtime=container_runtime,
+            require_container=require_container,
+            require_structured_results=require_structured_results,
             timeout_seconds=timeout_seconds,
         )
         killed, is_runner_error, detail = _classify_v3_mutant_result(res)
@@ -476,7 +485,7 @@ def run_v3_mutant_harness(
                 )
 
         for item in generated:
-            tmp = pathlib.Path(tempfile.mkdtemp(prefix="oracle-qa-v3-", dir="/tmp"))
+            tmp = portable_mkdtemp(prefix="oracle-qa-v3-")
             try:
                 mdir = stage_pristine_tree(reference_dir, tmp / "mutant")
                 (mdir / item["path"]).write_text(item["source"], encoding="utf-8", newline="\n")

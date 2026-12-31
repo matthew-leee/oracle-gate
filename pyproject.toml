@@ -24,6 +24,7 @@ dev = ["pytest>=8.0"]
 
 [project.scripts]
 oracle-gate = "oracle_gate.cli:main"
+escalate_to_human = "oracle_gate.v2.governance.escalation:escalate_to_human_cli"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

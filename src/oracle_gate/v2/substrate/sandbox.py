@@ -23,17 +23,19 @@ import stat
 import subprocess
 import sys
 import tarfile
-import tempfile
 import threading
 from typing import Any, Mapping, Sequence
 
 from ...locked_paths import SAFE_GIT_FLAGS
 from ...yaml_io import StrictLoadError, load_json_text, sha256_bytes
+from . import env_policy as _env_policy
 from .env_policy import (
     EStrictError,
     SAFE_PATH_DIRS,
     _finding,
     build_scrubbed_env,
+    portable_mkdtemp,
+    portable_temp_base,
     verify_scrubbed_runtime_env,
 )
 from .preflight import _assert_safe_git_config, preflight_candidate_tree
@@ -255,21 +257,32 @@ class IsolatedRunOutput:
 # ---------------------------------------------------------------------------
 
 
+def _safe_git_bin_and_env() -> tuple[str, dict[str, str]]:
+    tmp_base = portable_temp_base()
+    if _env_policy._is_windows_host():
+        git_bin = shutil.which("git") or "git"
+        safe_path = str(pathlib.Path(git_bin).resolve().parent) if os.path.isabs(git_bin) else ""
+    else:
+        git_bin = "git"
+        safe_path = os.pathsep.join(SAFE_PATH_DIRS)
+    return git_bin, {
+        "PATH": safe_path,
+        "HOME": tmp_base,
+        "TMPDIR": tmp_base,
+        "LC_ALL": "C.UTF-8",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_ATTR_NOSYSTEM": "1",
+    }
+
+
 def _git_rev_parse(repo_dir: pathlib.Path, rev: str) -> str | None:
     if (repo_dir / ".git").exists():
         _assert_safe_git_config(repo_dir)
-    git_env = {
-        "PATH": os.pathsep.join(SAFE_PATH_DIRS),
-        "HOME": "/tmp",
-        "TMPDIR": "/tmp",
-        "LC_ALL": "C.UTF-8",
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": "/dev/null",
-        "GIT_ATTR_NOSYSTEM": "1",
-    }
+    git_bin, git_env = _safe_git_bin_and_env()
     try:
         proc = subprocess.run(
-            ["git", *SAFE_GIT_FLAGS, "-C", str(repo_dir), "rev-parse", rev],
+            [git_bin, *SAFE_GIT_FLAGS, "-C", str(repo_dir), "rev-parse", rev],
             env=git_env,
             capture_output=True,
             text=True,
@@ -417,18 +430,10 @@ def _checkout_git_commit(repo_dir: pathlib.Path, commit_sha: str, dest: pathlib.
 
     _assert_safe_git_config(repo_dir)
     dest.mkdir(parents=True, exist_ok=True)
-    git_env = {
-        "PATH": os.pathsep.join(SAFE_PATH_DIRS),
-        "HOME": "/tmp",
-        "TMPDIR": "/tmp",
-        "LC_ALL": "C.UTF-8",
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": "/dev/null",
-        "GIT_ATTR_NOSYSTEM": "1",
-    }
+    git_bin, git_env = _safe_git_bin_and_env()
     proc = subprocess.run(
         [
-            "git",
+            git_bin,
             *SAFE_GIT_FLAGS,
             "-c",
             "core.attributesFile=/dev/null",
@@ -805,6 +810,13 @@ def run_isolated_verify_script(
     result-channel custody, and post-run artifact scanning.
     """
 
+    if _env_policy._is_windows_host() and not container_image:
+        raise EStrictError(
+            "WINDOWS_HOST_UNSUPPORTED",
+            "E_strict host subprocess mode is not supported on native Windows; "
+            "run inside WSL2 Ubuntu or supply --container-image",
+        )
+
     script_sha_before = sha256_bytes(script_real.read_bytes())
     script_text = script_real.read_text(encoding="utf-8", errors="replace")
     first_line = script_text.splitlines()[:1]
@@ -813,7 +825,7 @@ def run_isolated_verify_script(
     )
     wants_structured_channel = "ORACLE_HARNESS_RESULT_FD" in script_text
 
-    temp_root = pathlib.Path(tempfile.mkdtemp(prefix="oracle-estrict-", dir="/tmp"))
+    temp_root = portable_mkdtemp(prefix="oracle-estrict-")
     try:
         staged_candidate = stage_pristine_tree(candidate_dir, temp_root / "candidate")
         staged_tree_hash = _compute_staged_tree_hash(staged_candidate)
@@ -1162,6 +1174,13 @@ def run_isolated_pytest_suite(
     Replaces the previously duplicated ``_run_candidate_tests_scrubbed`` in ``qa_check.py``.
     """
 
+    if _env_policy._is_windows_host():
+        raise EStrictError(
+            "WINDOWS_HOST_UNSUPPORTED",
+            "E_strict isolated pytest subprocess mode is not supported on native Windows; "
+            "run inside WSL2 Ubuntu or supply --container-image",
+        )
+
     cand_real = candidate_dir.resolve()
     if preflight_candidate_tree(
         cand_real,
@@ -1175,7 +1194,7 @@ def run_isolated_pytest_suite(
     if env_findings:
         return False
 
-    temp_root = pathlib.Path(tempfile.mkdtemp(prefix="oracle-mut-env-", dir="/tmp"))
+    temp_root = portable_mkdtemp(prefix="oracle-mut-env-")
     try:
         home_work = temp_root / "home"
         tmp_work = temp_root / "tmp"

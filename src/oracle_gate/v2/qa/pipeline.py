@@ -9,11 +9,11 @@ from __future__ import annotations
 
 import pathlib
 import shutil
-import tempfile
 from typing import Any, Mapping, Sequence
 
 from ...v2_schemas import RUNG_RANK
 from ...yaml_io import dump_json
+from ..substrate.env_policy import EStrictError, portable_mkdtemp
 from ..substrate.preflight import _collect_conftest_hashes
 from ..substrate.sandbox import _checkout_git_commit
 from .common import QAInputMode, _build_qa_report, _changed_lines_by_file, _is_python_script
@@ -42,10 +42,26 @@ def run_qa_check(
     contract_only_wire_mode: bool = False,
     fail_fast: bool = False,
     extra_path_entries: Sequence[str] = (),
+    container_image: str | None = None,
+    container_runtime: str = "docker",
+    require_container: bool = False,
+    require_structured_results: bool = False,
     timeout_seconds: int = 60,
     out_path: str | pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Single unified Lean Oracle QA Pack (V0, V1, V2, V3/V4, V6) stage machine."""
+
+    effective_container_image = container_image
+    if effective_container_image is None and isinstance(review, Mapping):
+        raw_img = review.get("e_strict_container_image")
+        if isinstance(raw_img, str) and raw_img.strip():
+            effective_container_image = raw_img.strip()
+    if require_container and not effective_container_image:
+        raise EStrictError(
+            "CONTAINER_REQUIRED",
+            "require_container=True refuses uncontainerized host subprocess execution; "
+            "supply --container-image or set e_strict_container_image in review.yaml",
+        )
 
     effective_mode = input_mode or (
         QAInputMode.CONTRACT_ONLY_WIRE if contract_only_wire_mode else QAInputMode.FULL_EXAMINER_REVIEW
@@ -120,6 +136,10 @@ def run_qa_check(
         expected_conftest_hashes=base_conftest_hashes,
         require_review_contrastive_pairs=eff_contrastive,
         extra_path_entries=extra_path_entries,
+        container_image=effective_container_image,
+        container_runtime=container_runtime,
+        require_container=require_container,
+        require_structured_results=require_structured_results,
         timeout_seconds=timeout_seconds,
     )
     all_issues.extend(v1_issues)
@@ -138,6 +158,10 @@ def run_qa_check(
         achieved_rung_override=achieved_rung_override,
         expected_conftest_hashes=base_conftest_hashes,
         extra_path_entries=extra_path_entries,
+        container_image=effective_container_image,
+        container_runtime=container_runtime,
+        require_container=require_container,
+        require_structured_results=require_structured_results,
         timeout_seconds=timeout_seconds,
     )
     all_issues.extend(v2_issues)
@@ -160,6 +184,10 @@ def run_qa_check(
         expected_conftest_hashes=base_conftest_hashes,
         changed_lines_map=changed_lines_map,
         extra_path_entries=extra_path_entries,
+        container_image=effective_container_image,
+        container_runtime=container_runtime,
+        require_container=require_container,
+        require_structured_results=require_structured_results,
         timeout_seconds=timeout_seconds,
     )
     all_issues.extend(v3_issues)
@@ -175,6 +203,8 @@ def run_qa_check(
         base_dir=bdir,
         expected_conftest_hashes=base_conftest_hashes,
         extra_path_entries=extra_path_entries,
+        container_image=effective_container_image,
+        container_runtime=container_runtime,
         timeout_seconds=timeout_seconds,
     )
     all_issues.extend(v4_issues)
@@ -193,6 +223,10 @@ def run_qa_check(
         achieved_rung_override=achieved_rung_override,
         expected_conftest_hashes=base_conftest_hashes,
         extra_path_entries=extra_path_entries,
+        container_image=effective_container_image,
+        container_runtime=container_runtime,
+        require_container=require_container,
+        require_structured_results=require_structured_results,
         timeout_seconds=timeout_seconds,
     )
     all_issues.extend(v6_issues)
@@ -288,7 +322,7 @@ def run_v2_wire_qa_check(
     script_text = vpath.read_text(encoding="utf-8")
     is_python_script = _is_python_script(vpath, script_text)
 
-    tmp_root = pathlib.Path(tempfile.mkdtemp(prefix="oracle-wire-qa-", dir="/tmp"))
+    tmp_root = portable_mkdtemp(prefix="oracle-wire-qa-")
     try:
         src_repo = pathlib.Path(repo_dir).resolve()
         base_dir = tmp_root / "base"

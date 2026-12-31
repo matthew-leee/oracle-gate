@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import pathlib
 import re
+import tempfile
 from typing import Mapping, Sequence
 
 from ...v2_schemas import FORBIDDEN_JUDGE_VAULT_ENV_PREFIXES
@@ -58,6 +59,34 @@ HOOK_SCAN_CHECKS: tuple[str, ...] = (
     "symlink_injection",
     "stdlib_shadowing",
 )
+
+
+def _is_windows_host() -> bool:
+    return os.name == "nt"
+
+
+def portable_temp_base() -> str:
+    """Return ``/tmp`` on POSIX when available, otherwise ``tempfile.gettempdir()``."""
+
+    if not _is_windows_host() and os.name == "posix" and os.path.isdir("/tmp"):
+        return "/tmp"
+    return tempfile.gettempdir()
+
+
+def portable_mkdtemp(*, prefix: str = "oracle-") -> pathlib.Path:
+    """Create a temporary directory under ``portable_temp_base()``."""
+
+    return pathlib.Path(tempfile.mkdtemp(prefix=prefix, dir=portable_temp_base()))
+
+
+def _is_safe_abs_path(entry: str) -> bool:
+    if not entry or entry in {".", "./"}:
+        return False
+    if entry.startswith("/"):
+        return True
+    if os.name == "nt":
+        return os.path.isabs(entry)
+    return False
 
 
 class EStrictError(RuntimeError):
@@ -130,7 +159,7 @@ def build_scrubbed_env(
     safe_paths = list(SAFE_PATH_DIRS)
     for entry in extra_path_entries:
         raw_entry = str(entry).strip()
-        if not raw_entry or not raw_entry.startswith("/") or raw_entry in {".", "./"}:
+        if not _is_safe_abs_path(raw_entry):
             findings.append(
                 _finding(
                     "BASH_ENV",
@@ -143,10 +172,11 @@ def build_scrubbed_env(
         if resolved and resolved not in safe_paths:
             safe_paths.insert(0, resolved)
 
+    tmp_base = portable_temp_base()
     scrubbed: dict[str, str] = {
         "PATH": os.pathsep.join(safe_paths),
-        "HOME": "/tmp",
-        "TMPDIR": "/tmp",
+        "HOME": tmp_base,
+        "TMPDIR": tmp_base,
         "LC_ALL": "C.UTF-8",
         "LANG": "C.UTF-8",
         "PYTHONDONTWRITEBYTECODE": "1",
@@ -222,7 +252,7 @@ def verify_scrubbed_runtime_env(
             if key == "PYTHONPATH" and allowed_resolved:
                 entries = [e for e in val_str.split(os.pathsep) if e]
                 if entries and all(
-                    e.startswith("/") and pathlib.Path(e).resolve() in allowed_resolved
+                    _is_safe_abs_path(e) and pathlib.Path(e).resolve() in allowed_resolved
                     for e in entries
                 ):
                     continue
@@ -236,7 +266,7 @@ def verify_scrubbed_runtime_env(
 
     path_val = run_env.get("PATH", "")
     for part in path_val.split(os.pathsep):
-        if not part or not part.startswith("/") or part in {".", "./"}:
+        if not _is_safe_abs_path(part):
             findings.append(
                 _finding(
                     "BASH_ENV",

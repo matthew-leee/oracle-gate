@@ -67,6 +67,7 @@ from .llm_proxy import (
     LLMProviderFn,
     LocalCappedLLMProxy,
     make_http_llm_provider,
+    resolve_capped_llm_api_key,
     run_app_through_capped_llm,
 )
 from .manifest import build_job1b_manifest, execute_live_uat_spec
@@ -127,6 +128,7 @@ __all__ = [
     "measure_interactive_rung",
     "measure_network_endpoint_rung",
     "replay_bug_in_clean_container",
+    "resolve_capped_llm_api_key",
     "run_app_through_capped_llm",
     "run_app_through_egress_broker",
     "run_hardware_bench_uat",

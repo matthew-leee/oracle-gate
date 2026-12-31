@@ -13,7 +13,7 @@
 - **Runner Isolation:** Clean ephemeral container, scrubbed allowlist env (`PATH`, `HOME=/tmp`, `LC_ALL=C.UTF-8`; zero ambient secrets/tokens), read-only test/CI mounts, zero Vault/Judge keys.
 - **Install & Hook Hygiene:** MUST forbid editable installs (`pip install -e .` and language equivalents); install built wheels/immutable artifacts only. Pre-execution static+runtime scan MUST fail closed on untrusted `sitecustomize.py`, `usercustomize.py`, tampered `conftest.py`, `BASH_ENV`, `ENV`, `PYTHONSTARTUP`, `PYTHONPATH`, `.pth` injections, or unapproved `pytest` (`pytest11`) plugins.
 - **Honest `verified_at` Rung:** Every AC result and top-level run MUST report the exact achieved execution rung from `{cpu_software_gl, real_gpu, live_sandbox, mocked_local, human_required}`. Silent promotion to a higher rung is a hard failure; falling below the Examiner-declared rung MUST fail loudly.
-- **`verify.sh` JSON Result Schema (stdout/artifact `verify-result.json`, `additionalProperties: false`):**
+- **`verify.sh` JSON Result Schema (artifact `verify-result.json`, `additionalProperties: false`):** Under `E_strict` (`require_structured_results=True`), `verify.sh` MUST write the `verify-result.json` payload (`ac_results`) to the write-once harness file descriptor `$ORACLE_HARNESS_RESULT_FD` (untrusted stdout JSON NEVER grants `PASS` and fails closed with `UNTRUSTED_STDOUT_PASS_CHANNEL`):
 ```json
 {
   "schema_version": "2.0", "task_id": "string", "head_sha": "40-hex", "tree_hash": "40-hex",

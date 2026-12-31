@@ -962,6 +962,9 @@ def test_qa_check_v1_rejects_timeout_crash_and_silent_change_exemption(tmp_path:
                 "negative_cases": ["neg"],
             }
         ],
+        "live_uat": {
+            "modes": [{"mode": "scripted_live_cli", "declared_rung": "cpu_software_gl"}],
+        },
     }
     rep_crash = run_qa_check(
         task_id="T-V1-CRASH",
@@ -1008,6 +1011,9 @@ def test_qa_check_v1_rejects_timeout_crash_and_silent_change_exemption(tmp_path:
                 "negative_cases": ["neg"],
             }
         ],
+        "live_uat": {
+            "modes": [{"mode": "scripted_live_cli", "declared_rung": "cpu_software_gl"}],
+        },
     }
     good_v = tmp_path / "verify_good.sh"
     good_v.write_text(
@@ -2680,6 +2686,9 @@ def test_pr4_qa_check_required_skeleton_comment_trace_v4_no_self_attest_multilan
                 "negative_cases": ["inc(4)!=4"],
             }
         ],
+        "live_uat": {
+            "modes": [{"mode": "scripted_live_cli", "declared_rung": "cpu_software_gl"}],
+        },
     }
     rep_no_skel = run_qa_check(
         task_id="T-NO-SKEL",

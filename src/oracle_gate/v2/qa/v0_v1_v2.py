@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import ast
+import os
 import pathlib
 import re
+import shutil
 import subprocess
 import textwrap
 from typing import Any, Mapping, Sequence
 
-from ...v2_schemas import RUNG_RANK, VERIFIED_AT_RUNGS
+from ...v2_schemas import AC_KINDS, JOB1B_MODES, RUNG_RANK, VERIFIED_AT_RUNGS, validate_v2_schema
+from ...yaml_io import canonical_json
 from ..substrate.e_strict import e_strict_passed, run_e_strict
 from ..substrate.preflight import scan_editable_install_text
 from .common import (
@@ -797,6 +800,40 @@ def _scan_shell_variable_grep_selfref(code_lines: Sequence[str]) -> bool:
     return False
 
 
+def _normalize_path_for_bash(
+    path: str | os.PathLike[str], *, bash_exe: str | None = None
+) -> str:
+    """Normalize a script path to POSIX slashes (and ``/mnt/<vol>/...`` for WSL bash)."""
+
+    if isinstance(path, pathlib.Path) and path.exists():
+        raw = str(path.resolve())
+    else:
+        raw = os.fspath(path)
+    raw = raw.replace("\\", "/")
+    match = re.match(r"^([A-Za-z]):/(.*)$", raw)
+    if match:
+        vol = match.group(1).lower()
+        rest = match.group(2)
+        exe = (bash_exe or shutil.which("bash") or "").replace("\\", "/").lower()
+        if "system32/bash" in exe or "windowsapps/bash" in exe:
+            return f"/mnt/{vol}/{rest}"
+        return f"{match.group(1)}:/{rest}"
+    return raw
+
+
+def _review_has_key_path(mapping: Mapping[str, Any], key_path: str) -> bool:
+    if key_path in mapping:
+        return True
+    if "." not in key_path:
+        return False
+    cur: Any = mapping
+    for part in key_path.split("."):
+        if not isinstance(cur, Mapping) or part not in cur:
+            return False
+        cur = cur[part]
+    return True
+
+
 def _check_additive_skeleton(
     skeleton: Mapping[str, Any] | None,
     review: Mapping[str, Any],
@@ -812,10 +849,68 @@ def _check_additive_skeleton(
             )
         ]
     issues: list[dict[str, Any]] = []
+
+    governance = skeleton.get("governance")
+    raw_forbidden = (
+        governance.get("forbid_override_keys")
+        if isinstance(governance, Mapping)
+        else None
+    )
+    forbidden_keys: list[str] = []
+    if raw_forbidden is not None:
+        if not isinstance(raw_forbidden, list) or not all(
+            isinstance(k, str) and k.strip() for k in raw_forbidden
+        ):
+            issues.append(
+                _issue(
+                    "V0",
+                    "VIOLATION",
+                    "INVALID_REVIEW_SKELETON",
+                    "review-skeleton.yaml governance.forbid_override_keys must be a list of non-empty strings",
+                    path="review-skeleton.yaml",
+                )
+            )
+        else:
+            forbidden_keys = [k.strip() for k in raw_forbidden]
+
+    forbidden_set = set(forbidden_keys)
+    reported_forbidden: set[str] = set()
+    for fkey in forbidden_keys:
+        if _review_has_key_path(review, fkey):
+            reported_forbidden.add(fkey)
+            issues.append(
+                _issue(
+                    "V0",
+                    "VIOLATION",
+                    "FORBIDDEN_SKELETON_OVERRIDE",
+                    f"review.yaml must not copy or override forbidden skeleton key {fkey!r} (governance.forbid_override_keys)",
+                    path="review.yaml",
+                )
+            )
+    if (
+        raw_forbidden is not None
+        and "governance" not in reported_forbidden
+        and "governance.forbid_override_keys" not in reported_forbidden
+        and _review_has_key_path(review, "governance.forbid_override_keys")
+    ):
+        issues.append(
+            _issue(
+                "V0",
+                "VIOLATION",
+                "FORBIDDEN_SKELETON_OVERRIDE",
+                "review.yaml must not copy or override skeleton key 'governance.forbid_override_keys'",
+                path="review.yaml",
+            )
+        )
+
+    rules_forbidden = "required_rules" in forbidden_set or "rules" in forbidden_set
+    invariants_forbidden = "invariants" in forbidden_set
+    min_reviewers_forbidden = "min_reviewers" in forbidden_set
+
     skel_rules = skeleton.get("required_rules") or skeleton.get("rules") or []
     rev_rules = review.get("required_rules") or review.get("rules") or []
 
-    if isinstance(skel_rules, list):
+    if isinstance(skel_rules, list) and not rules_forbidden:
         rev_by_id: dict[str, Mapping[str, Any]] = {
             str(entry["id"]): entry
             for entry in (rev_rules if isinstance(rev_rules, list) else [])
@@ -844,13 +939,19 @@ def _check_additive_skeleton(
 
     skel_invariants = skeleton.get("invariants")
     rev_invariants = review.get("invariants")
-    if isinstance(skel_invariants, Mapping):
-        if not isinstance(rev_invariants, Mapping):
+    if isinstance(skel_invariants, Mapping) and not invariants_forbidden:
+        required_non_forbidden_keys = [
+            key
+            for key in sorted(skel_invariants.keys())
+            if f"invariants.{key}" not in forbidden_set
+        ]
+        if required_non_forbidden_keys and not isinstance(rev_invariants, Mapping):
             issues.append(
                 _issue("V0", "VIOLATION", "REVIEW_SKELETON_WEAKENED", "review.yaml dropped required invariants mapping from review-skeleton.yaml", path="review.yaml")
             )
-        else:
-            for key, req_val in sorted(skel_invariants.items()):
+        elif isinstance(rev_invariants, Mapping):
+            for key in required_non_forbidden_keys:
+                req_val = skel_invariants[key]
                 if key not in rev_invariants:
                     issues.append(
                         _issue("V0", "VIOLATION", "REVIEW_SKELETON_WEAKENED", f"review.yaml dropped required invariant {key!r}", path="review.yaml")
@@ -870,11 +971,130 @@ def _check_additive_skeleton(
                         _issue("V0", "VIOLATION", "REVIEW_SKELETON_WEAKENED", f"review.yaml lowered numeric floor {key!r} ({rev_invariants[key]} < {req_val})", path="review.yaml")
                     )
 
-    if isinstance(skeleton.get("min_reviewers"), int):
+    if isinstance(skeleton.get("min_reviewers"), int) and not min_reviewers_forbidden:
         rev_min = review.get("min_reviewers")
         if not isinstance(rev_min, int) or rev_min < skeleton["min_reviewers"]:
             issues.append(
                 _issue("V0", "VIOLATION", "REVIEW_SKELETON_WEAKENED", f"review.yaml lowered min_reviewers below skeleton floor ({skeleton['min_reviewers']})", path="review.yaml")
+            )
+    return issues
+
+
+def _has_nonempty_cases(cases: Any) -> bool:
+    if not isinstance(cases, list) or not cases:
+        return False
+    for item in cases:
+        if isinstance(item, str):
+            if not item.strip():
+                return False
+        elif isinstance(item, Mapping):
+            if not item:
+                return False
+        else:
+            return False
+    return True
+
+
+def _normalized_case_keys(cases: Sequence[Any]) -> set[str]:
+    keys: set[str] = set()
+    for item in cases:
+        if isinstance(item, str):
+            keys.add(" ".join(item.strip().lower().split()))
+        elif isinstance(item, Mapping):
+            keys.add(canonical_json(dict(item)))
+    return keys
+
+
+def _validate_review_live_uat(live_uat: Any) -> list[dict[str, Any]]:
+    issues: list[dict[str, Any]] = []
+    if not isinstance(live_uat, Mapping):
+        return [
+            _issue(
+                "V0",
+                "VIOLATION",
+                "INVALID_LIVE_UAT_SPEC",
+                "review.yaml live_uat must be a mapping declaring SPEC-V2 §3 modes",
+                path="review.yaml",
+            )
+        ]
+    if live_uat.get("skip_requested") is True:
+        issues.append(
+            _issue(
+                "V0",
+                "VIOLATION",
+                "LIVE_UAT_SKIP_FORBIDDEN_IN_REVIEW",
+                "review.yaml live_uat.skip_requested=true is forbidden; skipping Job 1B requires an authenticated Ed25519 Owner waiver (REQ-05 / SPEC-V2 §3)",
+                path="review.yaml",
+            )
+        )
+    modes = live_uat.get("modes")
+    if not isinstance(modes, list) or not modes:
+        issues.append(
+            _issue(
+                "V0",
+                "VIOLATION",
+                "INVALID_LIVE_UAT_SPEC",
+                "review.yaml live_uat.modes must be a non-empty list per SPEC-V2 §3",
+                path="review.yaml",
+            )
+        )
+    else:
+        for idx, entry in enumerate(modes):
+            if isinstance(entry, str):
+                if entry not in JOB1B_MODES:
+                    issues.append(
+                        _issue(
+                            "V0",
+                            "VIOLATION",
+                            "INVALID_LIVE_UAT_MODE",
+                            f"live_uat.modes[{idx}] mode {entry!r} is not in SPEC-V2 §3 modes {JOB1B_MODES}",
+                            path="review.yaml",
+                        )
+                    )
+            elif isinstance(entry, Mapping):
+                mode_name = entry.get("mode")
+                if not isinstance(mode_name, str) or mode_name not in JOB1B_MODES:
+                    issues.append(
+                        _issue(
+                            "V0",
+                            "VIOLATION",
+                            "INVALID_LIVE_UAT_MODE",
+                            f"live_uat.modes[{idx}].mode {mode_name!r} is not in SPEC-V2 §3 modes {JOB1B_MODES}",
+                            path="review.yaml",
+                        )
+                    )
+                if "declared_rung" in entry and str(entry.get("declared_rung") or "") not in RUNG_RANK:
+                    issues.append(
+                        _issue(
+                            "V0",
+                            "VIOLATION",
+                            "INVALID_LIVE_UAT_SPEC",
+                            f"live_uat.modes[{idx}].declared_rung {entry.get('declared_rung')!r} not in {VERIFIED_AT_RUNGS}",
+                            path="review.yaml",
+                        )
+                    )
+            else:
+                issues.append(
+                    _issue(
+                        "V0",
+                        "VIOLATION",
+                        "INVALID_LIVE_UAT_SPEC",
+                        f"live_uat.modes[{idx}] must be a SPEC-V2 §3 mode name or mode object",
+                        path="review.yaml",
+                    )
+                )
+    if not issues:
+        schema_res = validate_v2_schema("review-live-uat", dict(live_uat))
+        if not schema_res["valid"]:
+            msg = "; ".join(err["message"] for err in schema_res["errors"])
+            issues.append(
+                _issue(
+                    "V0",
+                    "VIOLATION",
+                    "INVALID_LIVE_UAT_SPEC",
+                    f"review.yaml live_uat failed SPEC-V2 §3 schema validation: {msg}",
+                    path="review.yaml",
+                )
             )
     return issues
 
@@ -953,13 +1173,26 @@ def run_v0_trivial_sweep(
                     if ast_i["code"] == "TAUTOLOGICAL_ASSERTION":
                         issues.append(_issue("V0", "VIOLATION", "TAUTOLOGICAL_ASSERTION", ast_i["message"], path=verify_script_path.name))
         else:
-            syntax_proc = subprocess.run(
-                ["bash", "-n", str(verify_script_path)], capture_output=True, text=True, timeout=10, check=False
-            )
-            if syntax_proc.returncode != 0:
+            bash_bin = shutil.which("bash")
+            if not bash_bin:
                 issues.append(
-                    _issue("V0", "VIOLATION", "VERIFY_SYNTAX_ERROR", f"verify.sh failed bash -n syntax check: {syntax_proc.stderr.strip()}", path=verify_script_path.name)
+                    _issue("V0", "VIOLATION", "VERIFY_SYNTAX_ERROR", "bash executable not found on PATH for verify.sh syntax check", path=verify_script_path.name)
                 )
+            else:
+                bash_target = _normalize_path_for_bash(verify_script_path, bash_exe=bash_bin)
+                try:
+                    syntax_proc = subprocess.run(
+                        [bash_bin, "-n", bash_target], capture_output=True, text=True, timeout=10, check=False
+                    )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    issues.append(
+                        _issue("V0", "VIOLATION", "VERIFY_SYNTAX_ERROR", f"verify.sh failed bash -n syntax check: {exc}", path=verify_script_path.name)
+                    )
+                else:
+                    if syntax_proc.returncode != 0:
+                        issues.append(
+                            _issue("V0", "VIOLATION", "VERIFY_SYNTAX_ERROR", f"verify.sh failed bash -n syntax check: {syntax_proc.stderr.strip()}", path=verify_script_path.name)
+                        )
             heredoc_re = re.compile(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?[^\n]*\n(.*?)\n[ \t]*\1\b", flags=re.S)
             inline_re = re.compile(r"(?:python(?:\d+(?:\.\d+)?)?|\$\{?PYTHON\}?)\b[^\n]*?\s-c\s+\$?(['\"])(.*?)\1", flags=re.S)
             h_matches = list(heredoc_re.finditer(script_text))
@@ -1008,6 +1241,27 @@ def run_v0_trivial_sweep(
     if not is_contract_wire or review_skeleton is not None:
         issues.extend(_check_additive_skeleton(review_skeleton, review))
 
+    if "e_strict_container_image" in review and review.get("e_strict_container_image") is not None:
+        raw_img = review.get("e_strict_container_image")
+        if not isinstance(raw_img, str) or not raw_img.strip():
+            issues.append(
+                _issue("V0", "VIOLATION", "INVALID_REVIEW_YAML", "review.yaml e_strict_container_image must be a non-empty string", path="review.yaml")
+            )
+
+    change_type = str(review.get("change_type") or "feature").strip().lower()
+    if "live_uat" in review:
+        issues.extend(_validate_review_live_uat(review.get("live_uat")))
+    elif not is_contract_wire and change_type in {"feature", "bugfix"}:
+        issues.append(
+            _issue(
+                "V0",
+                "VIOLATION",
+                "MISSING_LIVE_UAT_SPEC",
+                f"review.yaml for change_type={change_type!r} MUST declare non-empty live_uat.modes per REQ-05 / SPEC-V2 §3",
+                path="review.yaml",
+            )
+        )
+
     ac_checks = review.get("ac_checks")
     if not isinstance(ac_checks, list) or not ac_checks:
         issues.append(
@@ -1021,6 +1275,7 @@ def run_v0_trivial_sweep(
         if not isinstance(entry, Mapping):
             issues.append(_issue("V0", "VIOLATION", "INVALID_AC_CHECK_ENTRY", f"ac_checks[{idx}] must be a mapping", path="review.yaml"))
             continue
+        entry_issue_count_before = len(issues)
         ac_id = str(entry.get("ac_id") or "").strip()
         if not ac_id:
             issues.append(_issue("V0", "VIOLATION", "MISSING_AC_ID", f"ac_checks[{idx}] missing ac_id", path="review.yaml"))
@@ -1032,6 +1287,49 @@ def run_v0_trivial_sweep(
         rung = str(entry.get("declared_rung") or "")
         if rung not in RUNG_RANK:
             issues.append(_issue("V0", "VIOLATION", "INVALID_DECLARED_RUNG", f"{ac_id}: declared_rung {rung!r} not in {VERIFIED_AT_RUNGS}", path="review.yaml"))
+
+        raw_kind = entry.get("ac_kind")
+        if not isinstance(raw_kind, str) or raw_kind not in AC_KINDS:
+            issues.append(
+                _issue(
+                    "V0",
+                    "VIOLATION",
+                    "INVALID_AC_KIND",
+                    f"{ac_id}: ac_kind {raw_kind!r} is required and must be one of {AC_KINDS}",
+                    path="review.yaml",
+                )
+            )
+
+        if not is_contract_wire:
+            pos_cases = entry.get("positive_cases")
+            neg_cases = entry.get("negative_cases")
+            if not _has_nonempty_cases(pos_cases) or not _has_nonempty_cases(neg_cases):
+                issues.append(
+                    _issue(
+                        "V0",
+                        "VIOLATION",
+                        "MISSING_CONTRASTIVE_PAIR",
+                        f"AC {ac_id!r} must declare non-empty positive_cases and negative_cases",
+                        path="review.yaml",
+                    )
+                )
+            elif _normalized_case_keys(pos_cases) & _normalized_case_keys(neg_cases):
+                issues.append(
+                    _issue(
+                        "V0",
+                        "VIOLATION",
+                        "DUPLICATE_CONTRASTIVE_CASES",
+                        f"AC {ac_id!r} positive_cases and negative_cases must be distinct (identical case text detected)",
+                        path="review.yaml",
+                    )
+                )
+            if len(issues) == entry_issue_count_before:
+                ac_schema = validate_v2_schema("review-ac-check", dict(entry))
+                if not ac_schema["valid"]:
+                    msg = "; ".join(err["message"] for err in ac_schema["errors"])
+                    issues.append(
+                        _issue("V0", "VIOLATION", "INVALID_AC_CHECK_ENTRY", f"{ac_id}: {msg}", path="review.yaml")
+                    )
 
         if require_explicit_ac_trace:
             check_symbol = str(entry.get("check_id") or entry.get("check_name") or "").strip()
@@ -1061,6 +1359,10 @@ def run_v1_static_and_red_on_base(
     expected_conftest_hashes: Mapping[str, str] | None = None,
     require_review_contrastive_pairs: bool = True,
     extra_path_entries: Sequence[str] = (),
+    container_image: str | None = None,
+    container_runtime: str = "docker",
+    require_container: bool = False,
+    require_structured_results: bool = False,
     timeout_seconds: int = 60,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     """V1: Static anti-tautology + contrastive lint + per-AC Red-on-Base via E_strict substrate."""
@@ -1138,6 +1440,10 @@ def run_v1_static_and_red_on_base(
         expected_conftest_hashes=expected_conftest_hashes,
         extra_path_entries=extra_path_entries,
         expected_ac_ids=all_ac_ids,
+        container_image=container_image,
+        container_runtime=container_runtime,
+        require_container=require_container,
+        require_structured_results=require_structured_results,
         timeout_seconds=timeout_seconds,
     )
 
@@ -1152,6 +1458,7 @@ def run_v1_static_and_red_on_base(
                 "VERIFY_TIMEOUT", "RUNNER_EXEC_CRASH", "MALFORMED_VERIFY_OUTPUT",
                 "HOOK_SCAN_FAILED", "EDITABLE_INSTALL_BLOCKED", "VERIFY_SCRIPT_INSIDE_CANDIDATE",
                 "ENV_SCRUB_FAILED", "HUMAN_REQUIRED",
+                "UNSTRUCTURED_PASS_REJECTED", "UNTRUSTED_STDOUT_PASS_CHANNEL",
             }:
                 issues.append(_issue("V1", "VIOLATION", "V1_BASE_RUNNER_ERROR", f"AC {ac_id!r} hit runner {st} ({fc}) on base_dir; crash/timeout/block cannot satisfy Red-on-Base", path=verify_script_path.name))
         for ac_id in sorted(change_ac_ids):
@@ -1176,6 +1483,10 @@ def run_v2_green_on_reference(
     achieved_rung_override: str | None = None,
     expected_conftest_hashes: Mapping[str, str] | None = None,
     extra_path_entries: Sequence[str] = (),
+    container_image: str | None = None,
+    container_runtime: str = "docker",
+    require_container: bool = False,
+    require_structured_results: bool = False,
     timeout_seconds: int = 60,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """V2: verify.sh MUST pass cleanly via E_strict on reference/known-good baseline."""
@@ -1191,6 +1502,10 @@ def run_v2_green_on_reference(
         expected_conftest_hashes=expected_conftest_hashes,
         extra_path_entries=extra_path_entries,
         expected_ac_ids=expected_ac_ids,
+        container_image=container_image,
+        container_runtime=container_runtime,
+        require_container=require_container,
+        require_structured_results=require_structured_results,
         timeout_seconds=timeout_seconds,
     )
     if not e_strict_passed(ref_result):

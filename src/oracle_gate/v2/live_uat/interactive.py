@@ -12,14 +12,13 @@ import select
 import shutil
 import socket
 import subprocess
-import tempfile
 import time
 import urllib.parse
 from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
 from ...v2_schemas import MAX_QLLM_TURNS, validate_v2_schema
 from ...yaml_io import canonical_json, canonical_sha256, sha256_bytes
-from ..substrate.env_policy import build_scrubbed_env
+from ..substrate.env_policy import build_scrubbed_env, portable_mkdtemp
 from ..substrate.rungs import enforce_verified_at_rung
 from ..trust import LiveUATError, assert_zero_judge_or_vault_keys
 from .causality import (
@@ -320,8 +319,8 @@ class SubprocessContainerAAdapter:
 
     def _start(self) -> None:
         self._stop_process()
-        self._capture_dir = pathlib.Path(tempfile.mkdtemp(prefix="oracle-a-frames-", dir="/tmp"))
-        self._run_cwd = pathlib.Path(tempfile.mkdtemp(prefix="oracle-sut-run-", dir="/tmp"))
+        self._capture_dir = portable_mkdtemp(prefix="oracle-a-frames-")
+        self._run_cwd = portable_mkdtemp(prefix="oracle-sut-run-")
         copy_pristine_workspace(self._cwd, self._run_cwd)
         scrubbed, findings = build_scrubbed_env(extra_allowlist=self._extra_env)
         if findings:
@@ -425,7 +424,7 @@ class SubprocessContainerAAdapter:
         return self._rpc({"op": "action", "intent": dict(intent)})
 
     def spawn_clean(self) -> "SubprocessContainerAAdapter":
-        fresh_cwd = pathlib.Path(tempfile.mkdtemp(prefix="oracle-replay-sut-", dir="/tmp"))
+        fresh_cwd = portable_mkdtemp(prefix="oracle-replay-sut-")
         copy_pristine_workspace(self._cwd, fresh_cwd)
         return SubprocessContainerAAdapter(
             self._command,
@@ -578,7 +577,7 @@ class SubprocessContainerBQLLMAdapter:
     def _ensure_started(self) -> None:
         if self._proc is not None:
             return
-        self._isolated_cwd = pathlib.Path(tempfile.mkdtemp(prefix="oracle-container-b-", dir="/tmp"))
+        self._isolated_cwd = portable_mkdtemp(prefix="oracle-container-b-")
         scrubbed, findings = build_scrubbed_env(source_env=None)
         if findings:
             raise LiveUATError("CONTAINER_B_UNSAFE_ENV", "; ".join(f["detail"] for f in findings))

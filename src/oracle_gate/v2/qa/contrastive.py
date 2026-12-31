@@ -15,12 +15,11 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 from typing import Any, Mapping, Sequence
 
 from ...locked_paths import SAFE_GIT_FLAGS
 from ...yaml_io import load_structured_file, sha256_bytes
-from ..substrate.env_policy import build_scrubbed_env
+from ..substrate.env_policy import build_scrubbed_env, portable_mkdtemp
 from ..substrate.preflight import _collect_conftest_hashes, preflight_candidate_tree
 from ..substrate.sandbox import _checkout_git_commit, run_isolated_pytest_suite, stage_pristine_tree
 from .common import _changed_lines_by_file, _changed_source_files
@@ -494,7 +493,7 @@ def _run_python_entry_probes(
             "metamorphic_relations": [dict(r) for r in metamorphic_relations],
         }
     )
-    tmp_cwd = pathlib.Path(tempfile.mkdtemp(prefix="oracle-probe-cwd-", dir="/tmp"))
+    tmp_cwd = portable_mkdtemp(prefix="oracle-probe-cwd-")
     try:
         run_env["HOME"] = str(tmp_cwd)
         run_env["TMPDIR"] = str(tmp_cwd)
@@ -780,7 +779,7 @@ def run_contrastive_mutant_check(
 ) -> dict[str, Any]:
     """Run contrastive behavioral/metamorphic checks + V3 input & V4 code mutant harness."""
 
-    tmp_root = pathlib.Path(tempfile.mkdtemp(prefix="oracle-cm-check-", dir="/tmp"))
+    tmp_root = portable_mkdtemp(prefix="oracle-cm-check-")
     try:
         src_repo = pathlib.Path(repo_dir).resolve()
         base_dir = tmp_root / "base"
