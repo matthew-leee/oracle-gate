@@ -13,7 +13,6 @@ import pathlib
 import re
 import shutil
 import sys
-import tempfile
 from typing import Any, Mapping, Sequence
 
 from ...yaml_io import StrictLoadError, load_json_text, sha256_bytes
@@ -24,6 +23,7 @@ from .env_policy import (
     _finding,
     _is_forbidden_secret_env,
     build_scrubbed_env,
+    portable_mkdtemp,
 )
 from .rungs import enforce_verified_at_rung
 
@@ -602,6 +602,7 @@ def scan_startup_hooks(
                                 )
                             )
                 elif filename == "conftest.py" and not inspect_site:
+                    pinned_unmodified = False
                     if expected_conftest_hashes is None:
                         findings.append(
                             _finding(
@@ -635,7 +636,10 @@ def scan_startup_hooks(
                                     "tampered conftest.py hash mismatch against locked base",
                                 )
                             )
-                    findings.extend(_scan_conftest_ast(full, display))
+                        else:
+                            pinned_unmodified = True
+                    if not pinned_unmodified:
+                        findings.extend(_scan_conftest_ast(full, display))
                 elif filename in {"pyproject.toml", "setup.cfg", "setup.py", "pytest.ini", "tox.ini"} and not inspect_site:
                     findings.extend(_scan_pyproject_and_setup_plugins(full, display, approved))
                     try:
@@ -1014,7 +1018,7 @@ def run_e_strict_preflight(
     from .sandbox import _checkout_git_commit
 
     src_repo = pathlib.Path(repo_dir).resolve()
-    temp_root = pathlib.Path(tempfile.mkdtemp(prefix="oracle-preflight-", dir="/tmp"))
+    temp_root = portable_mkdtemp(prefix="oracle-preflight-")
     slugs: set[str] = set()
 
     try:

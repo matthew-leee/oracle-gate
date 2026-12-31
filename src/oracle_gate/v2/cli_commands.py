@@ -77,6 +77,10 @@ def register_v2_commands(cli: click.Group) -> None:
     @click.option("--mutant-dir", "mutant_dirs", multiple=True, help="Optional explicit V3 mutant directories.")
     @click.option("--max-auto-mutants", "max_auto_mutants", type=int, default=6, show_default=True)
     @click.option("--extra-path", "extra_paths", multiple=True, help="Extra trusted bin directories for PATH.")
+    @click.option("--container-image", "container_image", default=None, help="Optional OCI container image for isolated verify.sh execution (also honors review.yaml e_strict_container_image).")
+    @click.option("--container-runtime", "container_runtime", default="docker", show_default=True, help="OCI container runtime binary when --container-image is set.")
+    @click.option("--require-container", "require_container", is_flag=True, default=False, help="Refuse uncontainerized host subprocess execution; require --container-image or review.yaml e_strict_container_image.")
+    @click.option("--require-structured-results", "require_structured_results", is_flag=True, default=False, help="Reject exit-code-only PASS without structured per-AC results via $ORACLE_HARNESS_RESULT_FD.")
     @click.option("--timeout", "timeout_seconds", type=int, default=60, show_default=True)
     @click.option("--out", "out_path", default=None)
     @click.option("--json", "as_json", is_flag=True, default=False)
@@ -91,6 +95,10 @@ def register_v2_commands(cli: click.Group) -> None:
         mutant_dirs: tuple[str, ...],
         max_auto_mutants: int,
         extra_paths: tuple[str, ...],
+        container_image: str | None,
+        container_runtime: str,
+        require_container: bool,
+        require_structured_results: bool,
         timeout_seconds: int,
         out_path: str | None,
         as_json: bool,
@@ -104,20 +112,27 @@ def register_v2_commands(cli: click.Group) -> None:
         if not isinstance(skeleton, dict):
             _exit_fail("error: review-skeleton.yaml must be a mapping")
 
-        report = run_qa_check(
-            task_id=task_id,
-            verify_script=verify_path,
-            review=review,
-            base_dir=base_dir,
-            reference_dir=ref_dir,
-            review_skeleton=skeleton,
-            runner_profile=runner_profile,
-            explicit_mutant_dirs=mutant_dirs,
-            max_auto_mutants=max_auto_mutants,
-            extra_path_entries=extra_paths,
-            timeout_seconds=timeout_seconds,
-            out_path=out_path,
-        )
+        try:
+            report = run_qa_check(
+                task_id=task_id,
+                verify_script=verify_path,
+                review=review,
+                base_dir=base_dir,
+                reference_dir=ref_dir,
+                review_skeleton=skeleton,
+                runner_profile=runner_profile,
+                explicit_mutant_dirs=mutant_dirs,
+                max_auto_mutants=max_auto_mutants,
+                extra_path_entries=extra_paths,
+                container_image=container_image,
+                container_runtime=container_runtime,
+                require_container=require_container,
+                require_structured_results=require_structured_results,
+                timeout_seconds=timeout_seconds,
+                out_path=out_path,
+            )
+        except (EStrictError, ValueError) as exc:
+            _exit_fail(f"error: {exc}")
         if as_json:
             click.echo(dump_json(report), nl=False)
         else:
@@ -137,6 +152,7 @@ def register_v2_commands(cli: click.Group) -> None:
     @click.option("--root", "root_dir", default=None, help="Root directory for deterministic relative paths.")
     @click.option("--max-tokens", "max_tokens", type=int, default=16000, show_default=True)
     @click.option("--truncate", is_flag=True, default=False, help="Deterministically truncate on token cap.")
+    @click.option("--exclude", "excludes", multiple=True, help="Gitwildmatch glob or path to exclude (repeatable).")
     @click.option("--out-manifest", "out_manifest", default=None)
     @click.option("--out-bundle", "out_bundle", default=None)
     @click.option("--json", "as_json", is_flag=True, default=False)
@@ -145,6 +161,7 @@ def register_v2_commands(cli: click.Group) -> None:
         root_dir: str | None,
         max_tokens: int,
         truncate: bool,
+        excludes: tuple[str, ...],
         out_manifest: str | None,
         out_bundle: str | None,
         as_json: bool,
@@ -157,17 +174,22 @@ def register_v2_commands(cli: click.Group) -> None:
                 root_dir=root_dir,
                 max_tokens=max_tokens,
                 truncate=truncate,
+                exclude=excludes,
                 out_manifest=out_manifest,
                 out_bundle=out_bundle,
             )
         except (OSError, ValueError) as exc:
             _exit_fail(f"error: {exc}")
+        if manifest.get("truncated"):
+            for warn in manifest.get("warnings") or ["DOCS_PACK_TRUNCATED: docs pack was truncated to fit max_tokens"]:
+                click.echo(f"WARNING: {warn}", err=True)
         if as_json:
             click.echo(dump_json(manifest), nl=False)
         else:
+            trunc_note = ", truncated=True" if manifest.get("truncated") else ""
             click.echo(
                 f"OK docs pack built ({len(manifest['entries'])} files, "
-                f"{manifest['total_tokens']}/{manifest['max_tokens']} tokens, "
+                f"{manifest['total_tokens']}/{manifest['max_tokens']} tokens{trunc_note}, "
                 f"sha256={manifest['pack_sha256'][:16]}...)"
             )
 

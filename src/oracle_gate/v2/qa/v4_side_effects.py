@@ -47,6 +47,8 @@ def _run_v4_via_substrate(
     tree_dir: pathlib.Path,
     expected_conftest_hashes: Mapping[str, str] | None,
     extra_path_entries: Sequence[str],
+    container_image: str | None = None,
+    container_runtime: str = "docker",
     timeout_seconds: int,
 ) -> tuple[bool, IsolatedRunOutput | None]:
     """Run ``verify_script_path`` against ``tree_dir`` through the single E_strict substrate."""
@@ -74,6 +76,8 @@ def _run_v4_via_substrate(
         declared_rung="cpu_software_gl",
         achieved_env_rung="cpu_software_gl",
         runner_profile_name="hosted_cpu",
+        container_image=container_image,
+        container_runtime=container_runtime,
         timeout_seconds=timeout_seconds,
         capture_fs_snapshots=True,
     )
@@ -95,6 +99,8 @@ def run_v4_side_effect_probes(
     base_dir: pathlib.Path | None = None,
     expected_conftest_hashes: Mapping[str, str] | None = None,
     extra_path_entries: Sequence[str] = (),
+    container_image: str | None = None,
+    container_runtime: str = "docker",
     timeout_seconds: int = 60,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """V4: Probe external/filesystem side effects during verify.sh execution."""
@@ -111,6 +117,8 @@ def run_v4_side_effect_probes(
         tree_dir=reference_dir,
         expected_conftest_hashes=expected_conftest_hashes,
         extra_path_entries=extra_path_entries,
+        container_image=container_image,
+        container_runtime=container_runtime,
         timeout_seconds=timeout_seconds,
     )
     if not preflight_ok or run_out is None:
@@ -194,6 +202,8 @@ def run_v4_side_effect_probes(
             tree_dir=base_dir,
             expected_conftest_hashes=expected_conftest_hashes,
             extra_path_entries=extra_path_entries,
+            container_image=container_image,
+            container_runtime=container_runtime,
             timeout_seconds=timeout_seconds,
         )
         if b_ok and b_out is not None and not b_out.timed_out:

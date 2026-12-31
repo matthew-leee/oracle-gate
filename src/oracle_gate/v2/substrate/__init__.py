@@ -18,6 +18,8 @@ from .env_policy import (
     _hook_check_name_for_env,
     _is_forbidden_secret_env,
     build_scrubbed_env,
+    portable_mkdtemp,
+    portable_temp_base,
     verify_scrubbed_runtime_env,
 )
 from .preflight import (
@@ -117,6 +119,8 @@ __all__ = [
     "e_strict_passed",
     "enforce_verified_at_rung",
     "measure_runtime_rung",
+    "portable_mkdtemp",
+    "portable_temp_base",
     "preflight_candidate_tree",
     "probe_host_capabilities",
     "resolve_runner_profile",

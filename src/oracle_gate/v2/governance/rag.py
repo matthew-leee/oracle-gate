@@ -8,9 +8,17 @@ import pathlib
 import re
 from typing import Any, Mapping, Sequence
 
+from ...locked_paths import LockedPathError, compile_pathspec
 from ...v2_schemas import MAX_RAG_B_CARDS, MAX_RAG_B_TTL_DAYS, validate_v2_schema
 from ...yaml_io import canonical_json, canonical_sha256, dump_json, sha256_bytes, sha256_text
 from ..live_uat.injection import scan_prompt_injection
+
+SELF_MANIFEST_FILENAMES: frozenset[str] = frozenset(
+    {
+        "manifest.sha256.json",
+        "docs-manifest.json",
+    }
+)
 
 RULE_DRIFT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
@@ -81,6 +89,7 @@ def build_docs_pack(
     root_dir: str | pathlib.Path | None = None,
     max_tokens: int = 16_000,
     truncate: bool = False,
+    exclude: Sequence[str] = (),
     out_manifest: str | pathlib.Path | None = None,
     out_bundle: str | pathlib.Path | None = None,
 ) -> dict[str, Any]:
@@ -88,6 +97,32 @@ def build_docs_pack(
 
     if max_tokens < 1:
         raise ValueError("max_tokens must be >= 1")
+
+    cleaned_excludes = [
+        str(pat).replace("\\", "/").lstrip("./").strip()
+        for pat in exclude
+        if str(pat).strip()
+    ]
+    try:
+        exclude_spec = compile_pathspec(cleaned_excludes) if cleaned_excludes else None
+    except LockedPathError as exc:
+        raise ValueError(f"INVALID_EXCLUDE_PATTERN: {exc}") from exc
+    out_resolved: set[pathlib.Path] = set()
+    if out_manifest is not None:
+        out_resolved.add(pathlib.Path(out_manifest).resolve())
+    if out_bundle is not None:
+        out_resolved.add(pathlib.Path(out_bundle).resolve())
+
+    def _is_excluded(rel_path: str, *, rel_to_src: str | None = None, filename: str = "") -> bool:
+        if exclude_spec is None:
+            return False
+        if exclude_spec.match_file(rel_path):
+            return True
+        if rel_to_src and exclude_spec.match_file(rel_to_src):
+            return True
+        if filename and exclude_spec.match_file(filename):
+            return True
+        return False
 
     resolved_files: list[tuple[str, pathlib.Path]] = []
     base = pathlib.Path(root_dir).resolve() if root_dir is not None else None
@@ -103,26 +138,44 @@ def build_docs_pack(
             raise FileNotFoundError(f"approved doc source {raw_src!r} does not exist")
         if p.is_dir():
             for child in sorted(p.rglob("*")):
-                if child.is_file() and "__pycache__" not in child.parts:
-                    rel = (
-                        str(child.resolve().relative_to(base)).replace("\\", "/")
-                        if base is not None and base in child.resolve().parents
-                        else str(child.relative_to(p.parent)).replace("\\", "/")
-                    )
-                    resolved_files.append((rel, child.resolve()))
+                if (
+                    not child.is_file()
+                    or "__pycache__" in child.parts
+                    or ".git" in child.parts
+                ):
+                    continue
+                child_res = child.resolve()
+                if child.name in SELF_MANIFEST_FILENAMES or child_res in out_resolved:
+                    continue
+                rel = (
+                    str(child_res.relative_to(base)).replace("\\", "/")
+                    if base is not None and base in child_res.parents
+                    else str(child.relative_to(p.parent)).replace("\\", "/")
+                )
+                rel_to_src = str(child.relative_to(p)).replace("\\", "/")
+                if _is_excluded(rel, rel_to_src=rel_to_src, filename=child.name):
+                    continue
+                resolved_files.append((rel, child_res))
         else:
+            p_res = p.resolve()
+            if p.name in SELF_MANIFEST_FILENAMES or p_res in out_resolved:
+                continue
             rel = (
-                str(p.resolve().relative_to(base)).replace("\\", "/")
-                if base is not None and base in p.resolve().parents
+                str(p_res.relative_to(base)).replace("\\", "/")
+                if base is not None and base in p_res.parents
                 else p.name
             )
-            resolved_files.append((rel, p.resolve()))
+            if _is_excluded(rel, filename=p.name):
+                continue
+            resolved_files.append((rel, p_res))
 
     ordered = sorted(dict(resolved_files).items(), key=lambda pair: pair[0])
     entries: list[dict[str, Any]] = []
     bundle_parts: list[str] = []
     total_tokens = 0
     any_truncated = False
+    truncated_paths: list[str] = []
+    omitted_paths: list[str] = []
 
     for rel, full in ordered:
         raw_bytes = full.read_bytes()
@@ -139,11 +192,13 @@ def build_docs_pack(
             remaining = max(0, max_tokens - total_tokens)
             if remaining == 0:
                 any_truncated = True
+                omitted_paths.append(rel)
                 continue
             clipped = text[: remaining * 4]
             inc_sha = sha256_text(clipped)
             inc_tokens = estimate_tokens(clipped)
             any_truncated = True
+            truncated_paths.append(rel)
             entries.append(
                 {
                     "path": rel,
@@ -170,6 +225,18 @@ def build_docs_pack(
             bundle_parts.append(f"<!-- DOC: {rel} sha256={full_sha} truncated=false -->\n{text}\n")
             total_tokens += toks
 
+    warnings: list[str] = []
+    if any_truncated:
+        detail_bits: list[str] = []
+        if truncated_paths:
+            detail_bits.append(f"truncated={truncated_paths}")
+        if omitted_paths:
+            detail_bits.append(f"omitted={omitted_paths}")
+        warnings.append(
+            f"DOCS_PACK_TRUNCATED: docs pack exceeded max_tokens={max_tokens} "
+            f"({'; '.join(detail_bits) or 'content clipped'})"
+        )
+
     pack_sha = canonical_sha256(
         {
             "max_tokens": max_tokens,
@@ -185,6 +252,7 @@ def build_docs_pack(
         "total_tokens": total_tokens,
         "within_budget": total_tokens <= max_tokens,
         "truncated": any_truncated,
+        "warnings": warnings,
         "entries": entries,
     }
     schema_res = validate_v2_schema("docs-pack-manifest", manifest)

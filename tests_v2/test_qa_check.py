@@ -112,6 +112,9 @@ def _valid_review() -> dict:
                 "negative_cases": ["negative qty raises ValueError", "negative unit raises ValueError"],
             }
         ],
+        "live_uat": {
+            "modes": [{"mode": "scripted_live_cli", "declared_rung": "cpu_software_gl"}],
+        },
         "side_effect_probes": [
             {"id": "PROBE-NO-MUT", "kind": "no_repo_mutation", "target": "candidate"},
         ],

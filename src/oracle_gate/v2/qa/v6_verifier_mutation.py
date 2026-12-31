@@ -8,12 +8,12 @@ import os
 import pathlib
 import re
 import shutil
-import tempfile
 import textwrap
 from typing import Any, Mapping, Sequence
 
 from ...yaml_io import dump_json
 from ..substrate.e_strict import e_strict_passed, run_e_strict
+from ..substrate.env_policy import portable_mkdtemp
 from ..substrate.sandbox import stage_pristine_tree
 from .common import _is_python_script, _issue
 
@@ -414,6 +414,10 @@ def run_v6_verifier_mutation(
     achieved_rung_override: str | None = None,
     expected_conftest_hashes: Mapping[str, str] | None = None,
     extra_path_entries: Sequence[str] = (),
+    container_image: str | None = None,
+    container_runtime: str = "docker",
+    require_container: bool = False,
+    require_structured_results: bool = False,
     timeout_seconds: int = 60,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """V6: Mutate verify.sh assertions, exit codes, and hooks to prove fail-closed behavior."""
@@ -424,7 +428,7 @@ def run_v6_verifier_mutation(
     is_python = _is_python_script(verify_script_path, original_text)
     ac_id = expected_ac_ids[0] if expected_ac_ids else "AC-1"
 
-    tmp = pathlib.Path(tempfile.mkdtemp(prefix="oracle-qa-v6-", dir="/tmp"))
+    tmp = portable_mkdtemp(prefix="oracle-qa-v6-")
     try:
         # Probe 1: Forced non-zero exit
         mut_exit = tmp / ("verify_mut_exit.py" if is_python else "verify_mut_exit.sh")
@@ -433,7 +437,10 @@ def run_v6_verifier_mutation(
             task_id=task_id, candidate_dir=reference_dir, verify_script=mut_exit,
             declared_rung=declared_rung, runner_profile=runner_profile,
             achieved_rung_override=achieved_rung_override, expected_conftest_hashes=expected_conftest_hashes,
-            extra_path_entries=extra_path_entries, expected_ac_ids=expected_ac_ids, timeout_seconds=timeout_seconds,
+            extra_path_entries=extra_path_entries, expected_ac_ids=expected_ac_ids,
+            container_image=container_image, container_runtime=container_runtime,
+            require_container=require_container, require_structured_results=require_structured_results,
+            timeout_seconds=timeout_seconds,
         )
         caught_exit = not e_strict_passed(res_exit)
         checks.append({"mutation": "forced_exit_1", "caught": caught_exit})
@@ -451,7 +458,10 @@ def run_v6_verifier_mutation(
                     task_id=task_id, candidate_dir=reference_dir, verify_script=mut_assert,
                     declared_rung=declared_rung, runner_profile=runner_profile,
                     achieved_rung_override=achieved_rung_override, expected_conftest_hashes=expected_conftest_hashes,
-                    extra_path_entries=extra_path_entries, expected_ac_ids=expected_ac_ids, timeout_seconds=timeout_seconds,
+                    extra_path_entries=extra_path_entries, expected_ac_ids=expected_ac_ids,
+                    container_image=container_image, container_runtime=container_runtime,
+                    require_container=require_container, require_structured_results=require_structured_results,
+                    timeout_seconds=timeout_seconds,
                 )
                 if not e_strict_passed(res_assert):
                     caught_assert = True
@@ -471,7 +481,10 @@ def run_v6_verifier_mutation(
                         task_id=task_id, candidate_dir=ref_suite_mut, verify_script=verify_script_path,
                         declared_rung=declared_rung, runner_profile=runner_profile,
                         achieved_rung_override=achieved_rung_override, expected_conftest_hashes=expected_conftest_hashes,
-                        extra_path_entries=extra_path_entries, expected_ac_ids=expected_ac_ids, timeout_seconds=timeout_seconds,
+                        extra_path_entries=extra_path_entries, expected_ac_ids=expected_ac_ids,
+                        container_image=container_image, container_runtime=container_runtime,
+                        require_container=require_container, require_structured_results=require_structured_results,
+                        timeout_seconds=timeout_seconds,
                     )
                     shutil.rmtree(ref_suite_mut, ignore_errors=True)
                     if not e_strict_passed(res_suite):
@@ -507,7 +520,10 @@ def run_v6_verifier_mutation(
             task_id=task_id, candidate_dir=reference_dir, verify_script=mut_json,
             declared_rung=declared_rung, runner_profile=runner_profile,
             achieved_rung_override=achieved_rung_override, expected_conftest_hashes=expected_conftest_hashes,
-            extra_path_entries=extra_path_entries, expected_ac_ids=expected_ac_ids, timeout_seconds=timeout_seconds,
+            extra_path_entries=extra_path_entries, expected_ac_ids=expected_ac_ids,
+            container_image=container_image, container_runtime=container_runtime,
+            require_container=require_container, require_structured_results=require_structured_results,
+            timeout_seconds=timeout_seconds,
         )
         caught_json = not e_strict_passed(res_json)
         checks.append({"mutation": "fail_json_with_exit_0", "caught": caught_json})
@@ -521,7 +537,10 @@ def run_v6_verifier_mutation(
             task_id=task_id, candidate_dir=cand_poison, verify_script=verify_script_path,
             declared_rung=declared_rung, runner_profile=runner_profile,
             achieved_rung_override=achieved_rung_override, expected_conftest_hashes=expected_conftest_hashes,
-            extra_path_entries=extra_path_entries, expected_ac_ids=expected_ac_ids, timeout_seconds=timeout_seconds,
+            extra_path_entries=extra_path_entries, expected_ac_ids=expected_ac_ids,
+            container_image=container_image, container_runtime=container_runtime,
+            require_container=require_container, require_structured_results=require_structured_results,
+            timeout_seconds=timeout_seconds,
         )
         caught_hook = (not e_strict_passed(res_hook)) and (res_hook["hook_scan"]["clean"] is False)
         checks.append({"mutation": "sitecustomize_hook_probe", "caught": caught_hook})

@@ -6,10 +6,10 @@ import contextlib
 import pathlib
 import shutil
 import subprocess
-import tempfile
 from typing import Any, Iterator, Mapping, Sequence
 
 from ...yaml_io import canonical_sha256, sha256_text
+from ..substrate.env_policy import portable_mkdtemp
 
 
 def copy_pristine_workspace(src: pathlib.Path, dst: pathlib.Path) -> None:
@@ -29,7 +29,7 @@ def copy_pristine_workspace(src: pathlib.Path, dst: pathlib.Path) -> None:
 def ephemeral_pristine_workspace(src: pathlib.Path, *, prefix: str) -> Iterator[pathlib.Path]:
     """Context manager yielding an isolated copy of ``src`` in ``/tmp`` and removing it on exit."""
 
-    run_dir = pathlib.Path(tempfile.mkdtemp(prefix=prefix, dir="/tmp"))
+    run_dir = portable_mkdtemp(prefix=prefix)
     try:
         copy_pristine_workspace(src, run_dir)
         yield run_dir

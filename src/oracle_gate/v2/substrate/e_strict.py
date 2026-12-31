@@ -9,6 +9,7 @@ from typing import Any, Mapping, Sequence
 
 from ...v2_schemas import RUNG_RANK, validate_v2_schema
 from ...yaml_io import StrictLoadError, canonical_sha256, dump_json, load_json_text, sha256_bytes
+from . import env_policy as _env_policy
 from .env_policy import EStrictError, _finding, build_scrubbed_env, verify_scrubbed_runtime_env
 from .preflight import assert_verify_script_outside_candidate, scan_startup_hooks
 from .rungs import enforce_verified_at_rung, measure_runtime_rung, resolve_runner_profile
@@ -163,6 +164,12 @@ def run_e_strict(
         raise EStrictError(
             "CONTAINER_REQUIRED",
             "require_container=True refuses uncontainerized host subprocess execution; supply --container-image",
+        )
+    if _env_policy._is_windows_host() and not container_image:
+        raise EStrictError(
+            "WINDOWS_HOST_UNSUPPORTED",
+            "E_strict host subprocess mode is not supported on native Windows; "
+            "run inside WSL2 Ubuntu or supply --container-image",
         )
 
     rung_promotion_attempted = False

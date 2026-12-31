@@ -9,11 +9,10 @@ import pathlib
 import re
 import shutil
 import subprocess
-import tempfile
 from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 
 from ...yaml_io import canonical_sha256, sha256_bytes, sha256_text
-from ..substrate.env_policy import build_scrubbed_env
+from ..substrate.env_policy import build_scrubbed_env, portable_mkdtemp
 from ..substrate.rungs import enforce_verified_at_rung
 from ..trust import LiveUATError, assert_zero_judge_or_vault_keys, parse_iso_utc, utc_now_iso
 from .causality import (
@@ -138,7 +137,7 @@ class SubprocessHardwareBenchAdapter:
             raise LiveUATError("BENCH_UNSAFE_ENV", "; ".join(f["detail"] for f in findings))
         assert_zero_judge_or_vault_keys(scrubbed)
 
-        capture_dir = pathlib.Path(tempfile.mkdtemp(prefix="oracle-bench-frames-", dir="/tmp"))
+        capture_dir = portable_mkdtemp(prefix="oracle-bench-frames-")
         try:
             harness_frames: list[dict[str, Any]] = []
             if self._camera_capture_command is not None:

@@ -16,7 +16,17 @@ from .constants import VALID_LANE_CHANGE_TYPES
 from .contract_validator import validate_contract
 from .deploy import create_bless_deploy_attestation, run_deploy_check
 from .engine_lock import EngineLockError, is_valid_pinned_sha, load_engine_lock
-from .locked_paths import GitCommandError, LockedPathError, git_show
+from .locked_paths import (
+    GitCommandError,
+    LockedPathError,
+    archive_tree_violations,
+    check_locked_changes,
+    contract_scope_violations,
+    diff_tree,
+    effective_locked_paths,
+    fast_lane_violations,
+    git_show,
+)
 from .projector import (
     project_public_packet,
     render_packet_markdown,
@@ -25,6 +35,7 @@ from .projector import (
 from .redteam_selftest import run_redteam_selftest
 from .results import gate_result, merge_results, violation
 from .schemas import validate_schema
+from .static_gate_offline import _missing_unit_tests_violations
 from .treesitter_gate import evaluate_treesitter_static_gate
 from .yaml_io import (
     StrictLoadError,
@@ -1040,13 +1051,51 @@ def static_gate_command(
     if contract is not None and not isinstance(contract, dict):
         _exit_fail("error: contract must be a mapping")
 
-    if config is not None:
+    changed: list[str] = []
+    diff_entries: list[dict[str, str]] = []
+    git_static_failed = False
+    try:
+        diff_entries = diff_tree(repo_dir, base_sha, head_sha)
+        changed = [entry["path"] for entry in diff_entries]
+        violations.extend(
+            check_locked_changes(repo_dir, base_sha, head_sha, config, contract)
+        )
+        if isinstance(contract, dict) and contract.get("lane") == "fast":
+            violations.extend(
+                fast_lane_violations(repo_dir, base_sha, head_sha, config, contract)
+            )
+        violations.extend(
+            contract_scope_violations(repo_dir, base_sha, head_sha, contract)
+        )
+        violations.extend(archive_tree_violations(repo_dir, head_sha))
+    except (GitCommandError, LockedPathError) as exc:
+        git_static_failed = True
+        detail = getattr(exc, "stderr", "") or str(exc)
+        violations.append(violation("GIT_ERROR", detail.strip()[:400]))
+
+    is_valid_fast_lane = (
+        isinstance(contract, dict)
+        and contract.get("lane") == "fast"
+        and contract.get("change_type") == "docs_only"
+        and not any(
+            v.get("code") in {"FAST_LANE_PATH_VIOLATION", "LOCKED_PATH_VIOLATION"}
+            for v in violations
+        )
+    )
+    if not git_static_failed and config is not None and not is_valid_fast_lane:
         try:
             ts_res = evaluate_treesitter_static_gate(
                 repo_dir, base_sha, head_sha, config, contract
             )
             violations.extend(ts_res["violations"])
-        except (GitCommandError, LockedPathError) as exc:
+            violations.extend(
+                _missing_unit_tests_violations(config, contract, diff_entries)
+            )
+        except LockedPathError as exc:
+            violations.append(
+                violation("CONFIG_SCHEMA_INVALID", f"invalid static_policy glob: {exc}")
+            )
+        except GitCommandError as exc:
             detail = getattr(exc, "stderr", "") or str(exc)
             violations.append(violation("GIT_ERROR", detail.strip()[:400]))
 
@@ -1054,6 +1103,8 @@ def static_gate_command(
         merge_results(gate_result(violations))["violations"],
         base_sha=base_sha,
         head_sha=head_sha,
+        changed_paths=changed,
+        effective_locked_paths=effective_locked_paths(config, contract),
     )
     if as_json:
         click.echo(dump_json(result), nl=False)

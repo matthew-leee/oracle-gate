@@ -474,6 +474,9 @@ PY
                         "negative_cases": ["inc(-1) raises ValueError"],
                     }
                 ],
+                "live_uat": {
+                    "modes": [{"mode": "scripted_live_cli", "declared_rung": "cpu_software_gl"}],
+                },
             }
         ),
         encoding="utf-8",

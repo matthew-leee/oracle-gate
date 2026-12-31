@@ -41,6 +41,11 @@ JOB1B_MODES: tuple[str, ...] = (
     "scripted_live_cli",
 )
 
+AC_KINDS: tuple[str, ...] = (
+    "change",
+    "preserve",
+)
+
 # Forbidden secret / signing key prefixes that MUST NEVER exist in Job 1A or Job 1B.
 FORBIDDEN_JUDGE_VAULT_ENV_PREFIXES: tuple[str, ...] = (
     "ORACLE_JUDGE_",
@@ -338,6 +343,10 @@ V2_SCHEMAS: dict[str, dict[str, Any]] = {
             "total_tokens": {"type": "integer", "minimum": 0},
             "within_budget": {"type": "boolean"},
             "truncated": {"type": "boolean"},
+            "warnings": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
+            },
             "entries": {
                 "type": "array",
                 "items": {
@@ -427,6 +436,84 @@ V2_SCHEMAS: dict[str, dict[str, Any]] = {
             },
             "attested_at": {"type": "string", "minLength": 10},
             "notary_sig": {"type": "string", "minLength": 16},
+        },
+    },
+    "review-ac-check": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://oracle-gate.dev/schemas/v2/review-ac-check.schema.json",
+        "title": "Examiner review.yaml AC Check Entry",
+        "type": "object",
+        "additionalProperties": True,
+        "required": [
+            "ac_id",
+            "ac_kind",
+            "declared_rung",
+            "positive_cases",
+            "negative_cases",
+        ],
+        "properties": {
+            "ac_id": {"type": "string", "minLength": 1},
+            "ac_kind": {"type": "string", "enum": list(AC_KINDS)},
+            "declared_rung": {"type": "string", "enum": list(VERIFIED_AT_RUNGS)},
+            "positive_cases": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "anyOf": [
+                        {"type": "string", "minLength": 1},
+                        {"type": "object", "minProperties": 1},
+                    ]
+                },
+            },
+            "negative_cases": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "anyOf": [
+                        {"type": "string", "minLength": 1},
+                        {"type": "object", "minProperties": 1},
+                    ]
+                },
+            },
+        },
+    },
+    "review-live-uat": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://oracle-gate.dev/schemas/v2/review-live-uat.schema.json",
+        "title": "Examiner review.yaml live_uat Section (SPEC-V2 §3)",
+        "type": "object",
+        "additionalProperties": True,
+        "required": ["modes"],
+        "properties": {
+            "modes": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "anyOf": [
+                        {"type": "string", "enum": list(JOB1B_MODES)},
+                        {
+                            "type": "object",
+                            "additionalProperties": True,
+                            "required": ["mode"],
+                            "properties": {
+                                "mode": {"type": "string", "enum": list(JOB1B_MODES)},
+                                "declared_rung": {
+                                    "type": "string",
+                                    "enum": list(VERIFIED_AT_RUNGS),
+                                },
+                                "ac_id": {"type": "string", "minLength": 1},
+                                "ac_ids": {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "items": {"type": "string", "minLength": 1},
+                                },
+                            },
+                        },
+                    ]
+                },
+            },
+            "declared_rung": {"type": "string", "enum": list(VERIFIED_AT_RUNGS)},
+            "skip_requested": {"const": False},
         },
     },
 }
